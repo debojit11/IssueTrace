@@ -1,56 +1,54 @@
-from issue_agent.mock_data import MOCK_REPOSITORY
+from issue_agent.github_client import (get_file_content, search_repository_code,)
 
 
-def search_repository(query: str) -> list[str]:
+def search_repository(repo_url: str, query: str,) -> list[str]:
     """
-    Search repository file paths and file contents
-    for the given text query.
-    """
-
-    query_lower = query.lower()
-
-    matches = []
-
-    for path, content in MOCK_REPOSITORY["files"].items():
-        searchable_text = (path.lower() + "\n" + content.lower())
-
-        if query_lower in searchable_text:
-            matches.append(path)
-
-    return matches
-
-
-def read_file(path: str) -> str:
-    """
-    Return the contents of a repository file.
+    Search the real GitHub repository for relevant code.
     """
 
-    files = MOCK_REPOSITORY["files"]
-
-    if path not in files:
-        raise ValueError(f"File not found: {path}")
-
-    return files[path]
+    return search_repository_code(repo_url, query,)
 
 
-def find_tests(query: str) -> list[str]:
+def read_file(repo_url: str, path: str,) -> str:
     """
-    Search only test files.
+    Return the contents of a repository file
+    from the real GitHub repository.
     """
 
-    query_lower = query.lower()
+    return get_file_content( repo_url, path)
 
-    matches = []
 
-    for path, content in MOCK_REPOSITORY["files"].items():
+def find_tests(repo_url: str, query: str, repo_files: list[str],) -> list[str]:
+    """
+    Find likely test files related to the query.
+    """
 
-        if not (
-            path.startswith("tests/") or "test" in path.lower()):
-            continue
+    test_files = [path for path in repo_files
+        if (
+            path.startswith("tests/")
+            or "/tests/" in path.lower()
+            or "/test/" in path.lower()
+            or "test_" in path.lower()
+            or path.lower().endswith("test.php")
+            or path.lower().endswith("test.py")
+            or ".spec." in path.lower()
+            or ".test." in path.lower()
+        )
+    ]
 
-        searchable_text = (path.lower() + "\n" + content.lower())
+    query_terms = [term.lower() for term in query.split() if len(term) > 2]
 
-        if query_lower in searchable_text:
-            matches.append(path)
+    scored_matches = []
 
-    return matches
+    for path in test_files:
+        path_lower = path.lower()
+
+        score = sum(1 for term in query_terms if term in path_lower)
+
+        if score > 0:
+            scored_matches.append((score, path))
+
+    scored_matches.sort(
+        key=lambda item: (-item[0], item[1],))
+
+    return [path for _, path in scored_matches[:20]]
