@@ -1,12 +1,116 @@
 import httpx
 from dotenv import load_dotenv
 import os
+import io
+import zipfile
+
+
+_historical_snapshot_cache: dict[tuple[str, str], dict[str, str],] = {}
 
 
 load_dotenv()
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+
+
+def get_repository_snapshot(repo_url: str, ref: str,) -> dict[str, str]:
+    """
+    Download a public GitHub repository snapshot at an exact ref
+    and return searchable text files as {path: content}.
+
+    The snapshot is cached in memory for the lifetime of the process.
+    """
+
+    cache_key = (repo_url, ref)
+
+    if cache_key in _historical_snapshot_cache:
+        return _historical_snapshot_cache[cache_key]
+
+    owner, repo = parse_repo_url(repo_url)
+
+    url = f"https://codeload.github.com/{owner}/{repo}/zip/{ref}"
+
+    response = httpx.get(url, timeout=60.0, follow_redirects=True,)
+    response.raise_for_status()
+
+    searchable_extensions = {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".c",
+        ".cpp",
+        ".cc",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".md",
+    }
+
+    ignored_path_parts = {
+        "node_modules",
+        "vendor",
+        "dist",
+        "build",
+        ".git",
+        ".next",
+        "coverage",
+    }
+
+    files: dict[str, str] = {}
+
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+
+            # GitHub archives contain one generated root directory.
+            parts = member.filename.split("/", 1)
+
+            if len(parts) != 2:
+                continue
+
+            path = parts[1]
+
+            path_lower = path.lower()
+
+            if any( part in ignored_path_parts for part in path_lower.split("/")):
+                continue
+
+            extension = ("." + path_lower.rsplit(".", 1)[-1] if "." in path_lower else "")
+
+            if extension not in searchable_extensions:
+                continue
+
+            try:
+                content = archive.read(member).decode("utf-8", errors="replace",)
+            except Exception:
+                continue
+
+            files[path] = content
+
+    _historical_snapshot_cache[cache_key] = files
+
+    return files
 
 
 def get_github_headers() -> dict[str, str]:
@@ -45,10 +149,7 @@ def parse_repo_url(repo_url: str) -> tuple[str, str]:
     return owner, repo
 
 
-def get_issue(
-    repo_url: str,
-    issue_number: int,
-) -> dict:
+def get_issue(repo_url: str, issue_number: int,) -> dict:
     owner, repo = parse_repo_url(repo_url)
 
     issue_url = (
@@ -56,31 +157,21 @@ def get_issue(
         f"{owner}/{repo}/issues/{issue_number}"
     )
 
-    response = httpx.get(
-        issue_url,
-        headers=get_github_headers(),
-        timeout=20.0,
-    )
+    response = httpx.get(issue_url, headers=get_github_headers(), timeout=20.0,)
 
     response.raise_for_status()
 
     data = response.json()
 
     if "pull_request" in data:
-        raise ValueError(
-            f"Issue #{issue_number} is a pull request."
-        )
+        raise ValueError(f"Issue #{issue_number} is a pull request.")
 
     comments_url = (
         f"{GITHUB_API_BASE}/repos/"
         f"{owner}/{repo}/issues/{issue_number}/comments"
     )
 
-    comments_response = httpx.get(
-        comments_url,
-        headers=get_github_headers(),
-        timeout=20.0,
-    )
+    comments_response = httpx.get(comments_url, headers=get_github_headers(), timeout=20.0,)
 
     comments_response.raise_for_status()
 
@@ -104,14 +195,12 @@ def get_issue(
     }
 
 
-def get_repository_tree(repo_url: str,) -> dict:
+def get_repository_tree(repo_url: str, ref: str | None = None,) -> dict:
     owner, repo = parse_repo_url(repo_url)
 
     repo_response = httpx.get(
         f"{GITHUB_API_BASE}/repos/{owner}/{repo}",
-        headers={
-            "Accept": "application/vnd.github+json",
-        },
+        headers={"Accept": "application/vnd.github+json",},
         timeout=20.0,
     )
 
@@ -120,12 +209,13 @@ def get_repository_tree(repo_url: str,) -> dict:
     repo_data = repo_response.json()
 
     default_branch = repo_data["default_branch"]
+    target_ref = ref or default_branch
 
     tree_response = httpx.get(
         (
             f"{GITHUB_API_BASE}/repos/"
             f"{owner}/{repo}/git/trees/"
-            f"{default_branch}"
+            f"{target_ref}"
         ),
         params={"recursive": "1",},
         headers={"Accept": "application/vnd.github+json",},
@@ -136,7 +226,8 @@ def get_repository_tree(repo_url: str,) -> dict:
 
     tree_data = tree_response.json()
 
-    files = [item["path"] for item in tree_data["tree"] if item["type"] == "blob"]
+    files = [
+        item["path"] for item in tree_data["tree"] if item["type"] == "blob"]
 
     return {
         "name": repo_data["name"],
@@ -145,7 +236,7 @@ def get_repository_tree(repo_url: str,) -> dict:
     }
 
 
-def get_file_content(repo_url: str, path: str,) -> str:
+def get_file_content(repo_url: str, path: str, ref: str | None = None,) -> str:
     owner, repo = parse_repo_url(repo_url)
 
     url = (
@@ -153,12 +244,16 @@ def get_file_content(repo_url: str, path: str,) -> str:
         f"{owner}/{repo}/contents/{path}"
     )
 
+    params = {}
+
+    if ref:
+        params["ref"] = ref
+
     response = httpx.get(
         url,
-        headers={
-            "Accept": "application/vnd.github.raw+json",
-        },
+        headers={"Accept": "application/vnd.github.raw+json",},
         timeout=20.0,
+        params=params,
     )
 
     response.raise_for_status()
@@ -186,3 +281,5 @@ def search_repository_code(repo_url: str, query: str, limit: int = 10,) -> list[
     data = response.json()
 
     return [item["path"] for item in data.get("items", [])]
+
+

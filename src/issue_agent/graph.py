@@ -1,17 +1,17 @@
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
-from langgraph.checkpoint.memory import InMemorySaver
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
 from issue_agent.mock_data import (MOCK_ISSUE, MOCK_REPOSITORY,)
 from issue_agent.state import IssueAgentState
 from issue_agent.llm import model
 from issue_agent.models import (IssueTriage, InvestigationDecision, RootCauseHypothesis, EvidenceAssessment, FixPlan)
-from issue_agent.tools import (search_repository, read_file, find_tests,)
+from issue_agent.tools import (search_repository, read_file, find_tests, search_repository_at_ref)
 from issue_agent.github_client import (get_issue, get_repository_tree,)
 
 
 def load_issue(state: IssueAgentState):
     print("\n[load_issue]")
-
     print(
         f"Loading issue #{state['issue_number']} "
         f"from {state['repo_url']}"
@@ -19,12 +19,17 @@ def load_issue(state: IssueAgentState):
 
     issue = get_issue(state["repo_url"], state["issue_number"],)
 
-    print("Loaded:", issue["title"],)
+    print("Loaded:", issue["title"])
+
+    issue_comments = ([] if state["evaluation_mode"] else issue["comments"])
+
+    if state["evaluation_mode"]:
+        print("Evaluation mode: issue comments excluded")
 
     return {
         "issue_title": issue["title"],
         "issue_body": issue["body"],
-        "issue_comments": issue["comments"],
+        "issue_comments": issue_comments,
         "status": "issue_loaded",
     }
 
@@ -37,11 +42,13 @@ def load_repository(state: IssueAgentState):
         f"{state['repo_url']}"
     )
 
-    repository = get_repository_tree(state["repo_url"])
+    if state["repo_ref"]:
+        print("Repository ref:", state["repo_ref"])
 
-    print("Repository:", repository["name"],)
+    repository = get_repository_tree(state["repo_url"], ref=state["repo_ref"] or None,)
 
-    print("Files discovered:", len(repository["files"]),)
+    print("Repository:", repository["name"])
+    print("Files discovered:", len(repository["files"]))
 
     return {
         "repo_name": repository["name"],
@@ -320,13 +327,16 @@ def execute_investigation_tool(state: IssueAgentState):
     print(f"Executing {action}({target!r})")
 
     if action == "search_repository":
-        result = search_repository(state["repo_url"], target,)
+        if state["repo_ref"]:
+            result = search_repository_at_ref(state["repo_url"], state["repo_ref"], target, state["repo_files"],)
+        else:
+            result = search_repository(state["repo_url"], target,)
 
     elif action == "find_tests":
         result = find_tests(state["repo_url"], target, state["repo_files"],)
 
     elif action == "read_file":
-        result = read_file(state["repo_url"], target,)
+        result = read_file(state["repo_url"], target, ref=state["repo_ref"] or None,)
 
     else:
         raise ValueError(f"Unknown investigation action: {action}")
@@ -339,20 +349,13 @@ def execute_investigation_tool(state: IssueAgentState):
 
     updates = {
         "tool_result": str(result),
-
         "investigation_history": [observation],
-
         "investigation_round": (state["investigation_round"] + 1),
-
         "status": "tool_executed",
     }
 
-    # Only a successful read_file means that the complete
-    # contents of that file have been inspected.
     if action == "read_file":
-        updates["inspected_files"] = [
-            target
-        ]
+        updates["inspected_files"] = [target]
 
     return updates
 
@@ -980,6 +983,8 @@ builder.add_edge(
     END,
 )
 
-checkpointer = InMemorySaver()
+checkpoint_connection = sqlite3.connect("issuetrace_checkpoints.sqlite", check_same_thread=False,)
+
+checkpointer = SqliteSaver(checkpoint_connection)
 
 graph = builder.compile(checkpointer=checkpointer,)

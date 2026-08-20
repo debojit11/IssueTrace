@@ -4,8 +4,10 @@ from langgraph.types import Command
 
 def main():
     initial_state = {
-        "repo_url": "https://github.com/invoiceninja/invoiceninja",
-        "issue_number": 12196,
+        "repo_url": "https://github.com/vercel-labs/skills",
+        "repo_ref": "65658a84d05961bbd0e2ea1afedb976946131315",
+        "issue_number": 1808,
+        "evaluation_mode": True,
 
         "issue_title": "",
         "issue_body": "",
@@ -59,9 +61,21 @@ def main():
         "status": "started",
     }
 
-    config = {"configurable": {"thread_id": "issue-42-review",}}
+    config = {"configurable": {"thread_id": "eval-skills-1808-cerebras-snippetsearch-v1",}}
 
     result = graph.invoke(initial_state, config=config,)
+
+    snapshot = graph.get_state(config)
+
+    print("\nCHECKPOINT STATE")
+    print("-" * 60)
+    print("Status:", snapshot.values["status"])
+    print(
+        "Investigation round:",
+        snapshot.values["investigation_round"],
+    )
+    print("Next nodes:", snapshot.next)
+
 
     while "__interrupt__" in result:
         print("\nGRAPH PAUSED FOR HUMAN REVIEW")

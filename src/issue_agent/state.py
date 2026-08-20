@@ -5,7 +5,9 @@ from typing import Annotated, TypedDict
 class IssueAgentState(TypedDict):
     # User input
     repo_url: str
+    repo_ref: str
     issue_number: int
+    evaluation_mode: bool
 
     # Issue data
     issue_title: str

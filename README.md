@@ -2,15 +2,28 @@
 
 IssueTrace is a LangGraph-based multi-agent system for investigating open-source GitHub issues and producing evidence-grounded fix plans.
 
-The project is designed to behave less like a chatbot and more like a software-engineering investigation workflow: understand the issue, inspect the repository, gather evidence, adapt the investigation, form and challenge root-cause hypotheses, and produce a fix plan for human review.
+It is designed to behave less like a chatbot and more like a software-engineering investigation workflow: understand the issue, inspect the repository, gather evidence, adapt the investigation, form and challenge root-cause hypotheses, and produce a fix plan for human review.
 
-> Current status: V1 development — Milestone 8 complete.
+> **Status: V1 complete.** Milestones 1–10 are finished. The next phase is MCP integration, followed later by controlled patch/test capabilities.
+
+---
 
 ## Why IssueTrace?
 
-A GitHub issue usually does not contain enough information to confidently propose a fix. A developer may need to inspect several files, trace code paths, read issue comments, check tests, compare expected and actual behavior, and revise hypotheses as new evidence appears.
+A GitHub issue rarely contains enough information to safely propose a fix.
 
-IssueTrace is being built around that investigation loop:
+A developer often needs to:
+
+- inspect multiple files,
+- trace an execution path,
+- understand repository structure,
+- compare expected and actual behavior,
+- inspect tests,
+- revise a hypothesis as new evidence appears,
+- distinguish direct evidence from inference,
+- stop when the available evidence is still insufficient.
+
+IssueTrace is built around that loop.
 
 ```text
 Issue
@@ -29,88 +42,102 @@ Enough Evidence?
   ├── No  → Plan next investigation step
   └── Yes → Fix Plan
                 ↓
-          Human Review
+           Human Review
 ```
 
-The agentic behavior is the loop itself: observe, decide what evidence is needed next, use an appropriate tool, inspect the result, update the hypothesis, and adapt.
+The agentic behavior is not a single long prompt. It is the repeated cycle:
 
-## Current V1 Scope
+```text
+observe → decide what evidence is missing → use a tool → inspect result
+→ update hypothesis → reassess evidence → continue or stop
+```
 
-V1 starts with a public GitHub repository and issue supplied by the user.
+---
+
+## V1 Scope
+
+V1 starts with a public GitHub repository and an issue supplied by the user.
 
 ```text
 Repository URL + Issue Number
             ↓
-       Load Issue + Comments
+       Load Issue
+            ↓
+     Load Repository
             ↓
        Issue Triage
             ↓
-   Repository Investigation
+ Investigation Planning
             ↓
-      Evidence Gathering
+ Repository Investigation
             ↓
-    Root-Cause Analysis
+   Root-Cause Analysis
             ↓
-      Evidence Check
-       ├── Continue
-       ├── Sufficient
-       └── Budget Exhausted
+    Evidence Assessment
+      ├── Continue
+      ├── Sufficient
+      └── Budget Exhausted
             ↓
         Fix Planner
             ↓
-       Human-in-the-Loop
+    Human-in-the-Loop
 ```
 
-V1 is intentionally read-only. It does not automatically modify repositories, run arbitrary project code, open pull requests, install unknown dependencies, or execute unsafe shell commands.
+V1 is intentionally read-only.
 
-## Current Progress
+It does not automatically:
+
+- modify repository files,
+- install unknown dependencies,
+- run arbitrary project code,
+- execute arbitrary shell commands,
+- create branches,
+- create pull requests,
+- accept its own fix plan.
+
+---
+
+## V1 Milestones
 
 ### Milestone 1 — Project Foundation
 
-- uv-managed Python project
+- `uv`-managed Python project
 - `src/` package layout
 - Hatchling build configuration
 - LangGraph `StateGraph`
 - shared typed graph state
-- mock GitHub issue and repository data for early development
+- mock issue and repository data
 
-### Milestone 2 — Issue Triage Agent
+### Milestone 2 — Structured Issue Triage
 
-- structured LLM output with Pydantic models
-- issue classification
-- extraction of:
-  - issue type
-  - symptoms
-  - expected behavior
-  - actual behavior
-  - error clues
-  - reproduction clues
-- issue comments included as additional triage context
+Structured Pydantic output extracts:
+
+- issue type
+- symptoms
+- expected behavior
+- actual behavior
+- error clues
+- reproduction clues
+
+Issue comments can be included as behavioral context during normal runs.
 
 ### Milestone 3 — Repository Investigation Tools
 
-Implemented read-only repository tools:
+Read-only tools:
 
 - `search_repository(repo_url, query)`
-- `read_file(repo_url, path)`
+- `read_file(repo_url, path, ref=None)`
 - `find_tests(repo_url, query, repo_files)`
 
-The tools are tested independently from the agent so tool failures can be distinguished from planning, reasoning, or routing failures.
+Tools are tested independently so retrieval failures can be separated from planner/reasoning failures.
 
 ### Milestone 4 — Bounded Adaptive Investigation Loop
 
-The Investigation Planner now:
+The planner chooses one repository action at a time and replans after every observation.
 
-1. reads structured issue context,
-2. reviews previously gathered evidence,
-3. chooses one repository action,
-4. executes that action,
-5. stores the observation in graph state,
-6. replans based on new evidence.
+Investigation history is accumulated in graph state and a hard round budget prevents uncontrolled execution.
 
-Investigation history is accumulated with a LangGraph reducer and the loop has a hard investigation budget to prevent uncontrolled execution.
-
-The planner is explicitly biased toward progressing from discovery to evidence:
+The planner is biased toward turning discovery into evidence:
 
 ```text
 search_repository
@@ -122,12 +149,13 @@ search_repository
  read_file / find_tests
 ```
 
-Repeated broad searches are discouraged when relevant uninspected candidate files are already known.
+Known relevant uninspected files are preferred over repeated broad searches.
 
 ### Milestone 5 — Root-Cause Hypotheses and Evidence Sufficiency
 
-IssueTrace maintains a structured root-cause hypothesis with:
+IssueTrace maintains structured reasoning with:
 
+- hypothesis
 - supporting evidence
 - contradicting evidence
 - missing evidence
@@ -136,39 +164,39 @@ IssueTrace maintains a structured root-cause hypothesis with:
 
 Evidence and inference are deliberately separated.
 
-A repository search result is treated only as a discovered candidate path. Its contents do not become evidence until the file is actually read.
+A search result is only a candidate path. It does not become implementation evidence until the file is read.
 
-Evidence sufficiency is also independent of the investigation budget:
+Evidence sufficiency is independent of the investigation budget:
 
 ```text
 Enough evidence?
-├── Yes → investigation complete
+├── Yes → finish
 └── No
-    ├── budget remains → continue investigation
-    └── budget exhausted → stop as inconclusive
+    ├── budget remains → continue
+    └── budget exhausted → stop inconclusive
 ```
 
-A bounded investigation is therefore not forced to produce a conclusion.
+The agent is therefore allowed to finish without a confident answer.
 
 ### Milestone 6 — Evidence-Grounded Fix Planner
 
-The Fix Planner produces structured output including:
+The Fix Planner produces:
 
 - fix summary
-- files definitely to modify
+- confirmed files to modify
 - candidate files to modify
 - recommended changes
 - assumption-dependent changes
-- tests to add or update
+- tests to add/update
 - implementation risks
 - open questions
 - implementation confidence
 
-When evidence is incomplete, unverified implementation targets remain candidate files instead of being promoted to confirmed modification targets.
+When evidence is incomplete, speculative implementation targets remain candidates instead of being promoted to confirmed files.
 
 ### Milestone 7 — Human-in-the-Loop Review
 
-The graph now pauses before the final decision using LangGraph interrupts.
+The graph pauses before the final decision using LangGraph interrupts.
 
 The human reviewer can choose:
 
@@ -176,82 +204,133 @@ The human reviewer can choose:
 - `reject`
 - `investigate_more`
 
-An `investigate_more` decision reopens the investigation with a small additional budget and feeds reviewer feedback back into the planner.
-
-The graph currently uses an in-memory LangGraph checkpointer so interrupted execution can be resumed within the running workflow.
+`investigate_more` reopens the graph with a small additional investigation budget and feeds reviewer feedback back into planning.
 
 ### Milestone 8 — Real Public GitHub Investigation
 
-IssueTrace now works against real public GitHub repositories instead of only mock data.
+IssueTrace moved from mock data to real public repositories.
 
-Implemented GitHub integration includes:
+Implemented integration includes:
 
-- public issue loading
+- issue loading
 - issue comments
 - repository metadata
 - recursive repository tree discovery
-- authenticated GitHub code search
-- raw file retrieval
+- authenticated current-branch GitHub code search
+- historical raw file retrieval
 - repository test discovery
 - safe GitHub repository URL parsing
 - optional fine-grained GitHub PAT authentication
 
-The investigation planner was hardened to prioritize evidence-producing actions:
+Real-world testing also hardened planner behavior:
 
-1. read an already-discovered relevant file before searching again,
-2. inspect files named by missing evidence when their paths are known,
-3. use repository search primarily for discovery,
-4. avoid consecutive searches unless the previous search produced no useful candidates,
-5. never reread files already fully inspected.
+1. read discovered relevant files before searching again,
+2. inspect files named by missing evidence,
+3. use search primarily for discovery,
+4. avoid unnecessary consecutive searches,
+5. avoid rereading already inspected files.
 
-## Real-World Validation
+### Milestone 9 — Persistent Checkpointing
 
-Milestone 8 was validated against a real Invoice Ninja issue:
+IssueTrace uses persistent SQLite checkpointing so interrupted graph execution can survive process restarts.
 
-> Tasks tab when viewing an invoice display incorrect time
-
-The report described a mismatch where the Tasks tab displayed `1 h` while the billed amount represented `0.5 h`.
-
-IssueTrace loaded the issue and its comments, then investigated the live repository. After planner improvements, the workflow followed a focused path similar to:
+Checkpoint database:
 
 ```text
-Round 1
-search_repository("Tasks tab invoice")
-
-Round 2
-read_file("app/Livewire/TasksTable.php")
-
-Round 3
-read_file(
-  "resources/views/portal/ninja2020/components/livewire/tasks-table.blade.php"
-)
+issuetrace_checkpoints.sqlite
 ```
 
-The inspected view showed task duration rendered through:
+Fresh thread IDs are used for clean evaluation runs.
 
-```php
-\Carbon\CarbonInterval::seconds($task->calcDuration())
-    ->cascade()
-    ->forHumans()
+### Milestone 10 — Historical Evaluation and Retrieval Redesign
+
+Milestone 10 evaluated IssueTrace against real closed issues at their historical **pre-fix** repository state.
+
+Two state fields support this:
+
+```text
+repo_ref
+evaluation_mode
 ```
 
-This connected the reported display behavior to the actual rendering path and allowed the investigation to stop early with sufficient evidence rather than consuming the full investigation budget.
+When `evaluation_mode=True`:
 
-The same real-world test also exposed and helped fix two important agent-design problems:
+- repository reads target the historical SHA/tag,
+- issue comments are excluded to reduce post-fix leakage.
 
-- investigation budget was initially influencing evidence sufficiency,
-- the planner could repeatedly search instead of inspecting already discovered files.
+The milestone exposed the largest V1 architecture defect: historical search originally matched only file paths, not file contents.
 
-Both were corrected as part of Milestone 8.
+For example:
+
+```text
+query: deployGitStack
+```
+
+could not discover:
+
+```text
+src/lib/server/git.ts
+```
+
+even when that function existed inside the file.
+
+This was fixed with an exact-ref repository snapshot architecture.
+
+---
+
+## Historical Repository Search
+
+### Why GitHub code search was not enough
+
+Current-branch GitHub code search is useful for live repositories, but IssueTrace evaluation needs search against arbitrary historical refs.
+
+The first fallback searched only filenames and paths, which was insufficient for symbol discovery.
+
+### Final V1 approach
+
+IssueTrace now downloads the exact historical repository snapshot once and searches it locally.
+
+```text
+repo + historical ref
+        ↓
+download exact-ref ZIP snapshot
+        ↓
+extract searchable text/source files
+        ↓
+cache snapshot
+        ↓
+local content/symbol search
+```
+
+This avoids hundreds of GitHub Contents API requests and prevents default-branch leakage.
+
+Historical search:
+
+- prioritizes implementation source,
+- keeps tests as supporting evidence,
+- deprioritizes docs/examples,
+- returns path + matching source snippet.
+
+Example:
+
+```text
+typer/core.py
+669: def value_from_envvar(self, ctx: _click.Context) -> Any:
+670: rv = self.resolve_envvar_value(ctx)
+```
+
+This gives the planner context about *why* a candidate file matched instead of returning only a filename.
+
+---
 
 ## Current Architecture
 
 ```text
 START
   ↓
-Load Issue + Comments
+Load Issue
   ↓
-Load Repository Metadata
+Load Repository Metadata / Historical Ref
   ↓
 Issue Triage Agent
   ↓
@@ -272,23 +351,33 @@ Evidence Assessment
   │
   └── Sufficient
            ↓
-       Fix Planner
+        Fix Planner
            ↓
-     Human-in-the-Loop
-     ├── Approve
-     ├── Investigate More
-     └── Reject
+      Human-in-the-Loop
+      ├── Approve
+      ├── Investigate More
+      └── Reject
 ```
+
+---
 
 ## Agent Roles
 
 ### Issue Triage Agent
 
-Transforms the issue title, body, and comments into structured problem information.
+Transforms the issue title/body/comments into structured problem context.
 
 ### Investigation Planner
 
-Chooses the single best next repository action based on the issue, current hypothesis, missing evidence, prior observations, known repository files, inspected files, and reviewer feedback.
+Chooses the single best next repository action based on:
+
+- issue context,
+- current hypothesis,
+- missing evidence,
+- prior observations,
+- repository structure,
+- inspected files,
+- reviewer feedback.
 
 ### Repository Investigator
 
@@ -306,51 +395,210 @@ It does not consider investigation budget or round limits.
 
 ### Fix Planner
 
-Produces an evidence-grounded implementation plan with confirmed files, candidate files, recommended changes, test recommendations, risks, uncertainty, and confidence.
+Produces an evidence-grounded implementation plan with confirmed targets, candidate targets, tests, risks, open questions, and confidence.
 
 ### Human Reviewer
 
-Reviews the proposed plan and can approve it, reject it, or request further investigation.
+Can approve, reject, or request more investigation.
+
+---
 
 ## Evidence-First Design
 
-IssueTrace distinguishes between evidence and inference.
+IssueTrace explicitly separates direct evidence from inference.
 
-Examples of direct evidence include:
+### Examples of evidence
 
 - inspected source code
 - inspected tests
 - configuration
 - dependency declarations
 - issue descriptions
-- issue comments
-- directly observed repository structure
+- issue comments in normal mode
+- repository structure
+- historical source at the selected ref
 
-Examples of inference include:
+### Examples of inference
 
 - assumptions about framework behavior
-- likely execution paths not yet traced
-- suspected library behavior not verified in the repository
+- likely execution paths not yet inspected
+- suspected library behavior
 - guessed relationships between discovered files
+- speculative fix strategies
 
-A discovered file path is not evidence about its implementation until the file is read.
+A discovered path is not implementation evidence until its contents are inspected.
 
-A plausible hypothesis is not considered sufficient merely because the investigation budget has been exhausted.
+A plausible hypothesis is not considered sufficient simply because the round budget is exhausted.
 
-## Safety and Scope
+---
 
-The current version is deliberately conservative:
+## V1 Evaluation
+
+V1 was evaluated against three real issues using historical pre-fix repository states.
+
+### Case 1 — `vercel-labs/skills` #1808
+
+Issue:
+
+```text
+skills update re-resolves github.com lock entries through GH_HOST
+```
+
+Historical ref:
+
+```text
+65658a84d05961bbd0e2ea1afedb976946131315
+```
+
+After the historical-search redesign, IssueTrace correctly traced the failure mechanism through:
+
+- `buildUpdateInstallSource`
+- `src/update-source.ts`
+- `GH_HOST`
+- `src/source-parser.ts`
+- `getGitHubHost`
+- `src/add.ts`
+
+Result:
+
+- failure mechanism: correct
+- evidence discipline: strong
+- production fix strategy: partial
+
+The agent understood the host re-resolution regression but did not independently arrive at the maintainer's exact strategy of pinning public-GitHub child-process `GH_HOST` while preserving Enterprise/generic Git behavior.
+
+### Case 2 — `Finsys/dockhand` #1162
+
+Issue:
+
+```text
+Git stack not reflecting deletes from repo
+```
+
+Historical ref:
+
+```text
+v1.0.32
+```
+
+After the retrieval redesign, IssueTrace found the deployment implementation and identified copy-over behavior using `cpSync`.
+
+Result:
+
+- failure mechanism: correct
+- evidence: sufficient after additional investigation
+- fix strategy: partial
+
+The agent proposed cleaning the destination before copying, but the production implementation had to preserve runtime-created data and therefore tracked previously Git-synced files and deleted only stale tracked files.
+
+### Case 3 — `fastapi/typer` #1787
+
+Issue:
+
+```text
+envvar not working for typer.Option in 0.26.0
+```
+
+Historical ref:
+
+```text
+959a356fec72cedcfd4ee3f84790789f8e961989
+```
+
+The improved search led the graph to `typer/core.py`, where it found the exact defect:
+
+```python
+def value_from_envvar(...):
+    rv = self.resolve_envvar_value(ctx)
+
+    if rv is None:
+        return None
+
+    # missing:
+    return rv
+```
+
+Result:
+
+- root cause: exact
+- evidence: sufficient
+- confidence: high
+- fix plan: exact
+- completed within the original four-round investigation budget
+
+### Final V1 benchmark summary
+
+| Case | Root Cause | Evidence | Fix Plan |
+|---|---|---|---|
+| Typer #1787 | Exact | Sufficient | Exact |
+| Dockhand #1162 | Exact failure mechanism | Sufficient after extra investigation | Partial |
+| Skills #1808 | Exact failure mechanism | Strong/cautious | Partial |
+
+The main V1 limitation is therefore no longer repository discovery.
+
+It is:
+
+> IssueTrace can often identify the concrete failure mechanism, but a production-quality fix may require broader invariants, compatibility requirements, preservation constraints, or maintainer-specific design decisions that are not fully discovered during the bounded investigation.
+
+---
+
+## Real-World Validation Before Milestone 10
+
+Milestone 8 was validated against an Invoice Ninja issue where the Tasks tab displayed incorrect human-readable time.
+
+The investigation followed a path similar to:
+
+```text
+search_repository("Tasks tab invoice")
+→ read_file("app/Livewire/TasksTable.php")
+→ read_file("resources/views/.../tasks-table.blade.php")
+```
+
+The rendered duration path exposed:
+
+```php
+\Carbon\CarbonInterval::seconds($task->calcDuration())
+    ->cascade()
+    ->forHumans()
+```
+
+This connected the issue symptom to the actual rendering code and allowed the agent to stop once evidence became sufficient.
+
+---
+
+## Safety
+
+V1 deliberately stays conservative:
 
 - read-only repository investigation
 - bounded investigation loops
 - no arbitrary shell execution
 - no automatic dependency installation
 - no automatic code changes
-- no pull-request creation
+- no automatic test execution against unknown repositories
+- no PR creation
 - no destructive repository actions
 - human review before future write-oriented capabilities
 
-Future patching or repository write operations will require explicit human approval.
+---
+
+## LLM Providers Used During Development
+
+The LLM layer is isolated from graph orchestration so providers can change without redesigning the workflow.
+
+Providers/models evaluated during V1 included:
+
+- Groq — `openai/gpt-oss-120b`
+- Google Gemini models
+- NVIDIA Nemotron
+- Meta Muse Spark
+- Cerebras — `gpt-oss-120b`
+
+Cerebras GPT-OSS-120B became the practical V1 evaluation model because it provided very high inference speed, reliable structured output, and strong evidence discipline for a multi-call graph.
+
+Provider choice is not hard-coded into the graph architecture.
+
+---
 
 ## Tech Stack
 
@@ -362,14 +610,11 @@ Future patching or repository write operations will require explicit human appro
 - python-dotenv
 - uv
 - Hatchling
+- SQLite
 - GitHub REST API
+- GitHub codeload/archive snapshots for historical evaluation
 
-LLM providers used during development include:
-
-- Groq with `openai/gpt-oss-120b`
-- Google Generative AI models through LangChain
-
-The LLM layer is kept separate from graph orchestration so provider and model choices can evolve without redesigning the workflow.
+---
 
 ## Project Structure
 
@@ -385,6 +630,8 @@ open-source-issue-agent/
 │       ├── models.py
 │       ├── state.py
 │       └── tools.py
+├── docs/
+│   └── V1_MILESTONES_DEBUGGING.md
 ├── main.py
 ├── test_tools.py
 ├── pyproject.toml
@@ -394,16 +641,18 @@ open-source-issue-agent/
 └── README.md
 ```
 
+---
+
 ## Setup
 
-Clone the repository and enter the project directory:
+Clone the repository:
 
 ```bash
 git clone https://github.com/debojit11/IssueTrace.git
 cd IssueTrace
 ```
 
-Install dependencies with uv:
+Install dependencies:
 
 ```bash
 uv sync
@@ -414,14 +663,21 @@ Create a `.env` file.
 Example:
 
 ```env
+GITHUB_TOKEN=your_github_token
+CEREBRAS_API_KEY=your_cerebras_api_key
 GROQ_API_KEY=your_groq_api_key
 GOOGLE_API_KEY=your_google_api_key
-GITHUB_TOKEN=your_github_token
+MODEL_API_KEY=your_meta_model_api_key
+NVIDIA_API_KEY=your_nvidia_api_key
 ```
 
-`GITHUB_TOKEN` can be a fine-grained personal access token with read-only access to public repositories. Do not commit `.env` or any API tokens.
+Only configure providers you intend to use.
 
-Run the project:
+`GITHUB_TOKEN` should be a read-only token appropriate for public-repository access.
+
+Never commit `.env` or API tokens.
+
+Run IssueTrace:
 
 ```bash
 uv run python main.py
@@ -433,6 +689,8 @@ Run repository tool checks:
 uv run python test_tools.py
 ```
 
+---
+
 ## Roadmap
 
 - [x] Milestone 1 — Project skeleton and graph state
@@ -443,24 +701,45 @@ uv run python test_tools.py
 - [x] Milestone 6 — Evidence-grounded fix planner
 - [x] Milestone 7 — Human-in-the-loop review and investigate-more routing
 - [x] Milestone 8 — Real public GitHub repositories/issues
-- [ ] Milestone 9 — Persistence and checkpointing
-- [ ] Milestone 10 — Evaluation across multiple real issues
+- [x] Milestone 9 — Persistent SQLite checkpointing
+- [x] Milestone 10 — Historical multi-issue evaluation and retrieval redesign
 
-After V1, the project will continue into MCP integration, followed later by controlled capabilities such as patch generation, test execution, and deployment.
+### Next Phase — MCP
 
-## Next Steps
+The next roadmap phase introduces:
 
-The next V1 milestone is persistence and checkpointing beyond the current in-memory development workflow.
+- MCP architecture
+- MCP resources
+- MCP tools
+- MCP prompts
+- MCP lifecycle
+- local MCP server
+- MCP client
+- LangGraph + MCP integration
 
-After that, IssueTrace will be evaluated across multiple real issues to measure:
+After MCP, IssueTrace can evolve toward a controlled V2 workflow with patch generation, test execution, and human-approved repository changes.
 
-- investigation quality
-- evidence grounding
-- root-cause accuracy
-- unnecessary tool usage
-- planner efficiency
-- confidence calibration
-- behavior when evidence remains inconclusive
+---
+
+## V1 Known Limitations
+
+1. **Fix-plan quality can lag root-cause quality.** The agent may identify the correct failure mechanism but miss broader production constraints.
+2. **The investigation loop is bounded.** Complex issues may remain inconclusive within the configured round budget.
+3. **Historical repository snapshots focus on searchable text/source files.** Large binary assets and non-text artifacts are intentionally excluded.
+4. **V1 does not execute project code.** Dynamic/runtime confirmation is deferred to later controlled test/patch capabilities.
+5. **Issue comments are excluded during historical evaluation.** This reduces post-fix leakage but can remove legitimate behavioral clues available to a real maintainer.
+
+---
+
+## Engineering Notes
+
+A detailed milestone-by-milestone record of problems, debugging steps, failed approaches, and fixes is available in:
+
+```text
+docs/V1_MILESTONES_DEBUGGING.md
+```
+
+---
 
 ## License
 

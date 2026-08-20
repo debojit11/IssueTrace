@@ -1,7 +1,9 @@
+import os
+
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
-
+from langchain_openai import ChatOpenAI
 
 load_dotenv()
 
@@ -11,10 +13,36 @@ groq_model = ChatGroq(
     temperature=0,
 )
 
-gemma_model = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
+
+gemini_model = ChatGoogleGenerativeAI(
+    model="gemini-3.6-flash",
+    thinking_level="low",
 )
 
 
-# Temporary model for today's Milestone 8 work.
-model = gemma_model
+muse_model = ChatOpenAI(
+    model="muse-spark-1.2-contributor",
+    api_key=os.getenv("MODEL_API_KEY"),
+    base_url="https://api.meta.ai/v1",
+    use_responses_api=True,
+    temperature=1,
+    top_p=1,
+    max_tokens=4096,
+    extra_body={
+        "reasoning": {
+            "effort": "minimal",
+        },
+    },
+)
+
+
+cerebras_model = ChatOpenAI(
+    model="gpt-oss-120b",
+    api_key=os.getenv("CEREBRAS_API_KEY"),
+    base_url="https://api.cerebras.ai/v1",
+    temperature=0,
+    max_tokens=4096,
+)
+
+
+model = cerebras_model
