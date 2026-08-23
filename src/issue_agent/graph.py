@@ -1,13 +1,14 @@
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
-import sqlite3
-from langgraph.checkpoint.sqlite import SqliteSaver
 from issue_agent.mock_data import (MOCK_ISSUE, MOCK_REPOSITORY,)
 from issue_agent.state import IssueAgentState
 from issue_agent.llm import model
 from issue_agent.models import (IssueTriage, InvestigationDecision, RootCauseHypothesis, EvidenceAssessment, FixPlan)
-from issue_agent.tools import (search_repository, read_file, find_tests, search_repository_at_ref)
 from issue_agent.github_client import (get_issue, get_repository_tree,)
+from issue_agent.mcp_client import IssueTraceMCPClient
+
+
+mcp_client = IssueTraceMCPClient()
 
 
 def load_issue(state: IssueAgentState):
@@ -318,7 +319,7 @@ IMPORTANT INVESTIGATION RULES:
     }
 
 
-def execute_investigation_tool(state: IssueAgentState):
+async def execute_investigation_tool(state: IssueAgentState):
     print("\n[execute_investigation_tool]")
 
     action = state["investigation_action"]
@@ -327,16 +328,28 @@ def execute_investigation_tool(state: IssueAgentState):
     print(f"Executing {action}({target!r})")
 
     if action == "search_repository":
-        if state["repo_ref"]:
-            result = search_repository_at_ref(state["repo_url"], state["repo_ref"], target, state["repo_files"],)
-        else:
-            result = search_repository(state["repo_url"], target,)
+        mcp_result = await mcp_client.search_repo(repo_url=state["repo_url"], query=target, ref=state["repo_ref"] or None, limit=10,)
+
+        if mcp_result.is_error:
+            raise RuntimeError(f"MCP search_repository failed: {mcp_result.content}")
+
+        result = mcp_result.structured_content["result"]
 
     elif action == "find_tests":
-        result = find_tests(state["repo_url"], target, state["repo_files"],)
+        mcp_result = await mcp_client.find_tests(repo_url=state["repo_url"], query=target, ref=state["repo_ref"] or None,)
+
+        if mcp_result.is_error:
+            raise RuntimeError(f"MCP find_tests failed: {mcp_result.content}")
+
+        result = mcp_result.structured_content["result"]
 
     elif action == "read_file":
-        result = read_file(state["repo_url"], target, ref=state["repo_ref"] or None,)
+        mcp_result = await mcp_client.read_file(repo_url=state["repo_url"], path=target, ref=state["repo_ref"] or None,)
+
+        if not mcp_result.contents:
+            raise RuntimeError(f"MCP read_file returned no content for {target}")
+
+        result = mcp_result.contents[0].text
 
     else:
         raise ValueError(f"Unknown investigation action: {action}")
@@ -350,7 +363,7 @@ def execute_investigation_tool(state: IssueAgentState):
     updates = {
         "tool_result": str(result),
         "investigation_history": [observation],
-        "investigation_round": (state["investigation_round"] + 1),
+        "investigation_round": state["investigation_round"] + 1,
         "status": "tool_executed",
     }
 
@@ -982,9 +995,3 @@ builder.add_edge(
     "finish_rejected_review",
     END,
 )
-
-checkpoint_connection = sqlite3.connect("issuetrace_checkpoints.sqlite", check_same_thread=False,)
-
-checkpointer = SqliteSaver(checkpoint_connection)
-
-graph = builder.compile(checkpointer=checkpointer,)

@@ -1,8 +1,10 @@
-from issue_agent.graph import graph
+from issue_agent.graph import builder, mcp_client
 from langgraph.types import Command
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+import asyncio
 
 
-def main():
+async def main():
     initial_state = {
         "repo_url": "https://github.com/vercel-labs/skills",
         "repo_ref": "65658a84d05961bbd0e2ea1afedb976946131315",
@@ -61,134 +63,139 @@ def main():
         "status": "started",
     }
 
-    config = {"configurable": {"thread_id": "eval-skills-1808-cerebras-snippetsearch-v1",}}
+    config = {"configurable": {"thread_id": "skills-1808-mcp-final-check-1",}}
 
-    result = graph.invoke(initial_state, config=config,)
+    async with AsyncSqliteSaver.from_conn_string("issuetrace_checkpoints.sqlite") as checkpointer:
+        graph = builder.compile(checkpointer=checkpointer,)
 
-    snapshot = graph.get_state(config)
+        await mcp_client.connect()
 
-    print("\nCHECKPOINT STATE")
-    print("-" * 60)
-    print("Status:", snapshot.values["status"])
-    print(
-        "Investigation round:",
-        snapshot.values["investigation_round"],
-    )
-    print("Next nodes:", snapshot.next)
+        try:
+            result = await graph.ainvoke( initial_state, config=config,)
 
+            snapshot = await graph.aget_state(config)
 
-    while "__interrupt__" in result:
-        print("\nGRAPH PAUSED FOR HUMAN REVIEW")
-        print("-" * 60)
+            print("\nCHECKPOINT STATE")
+            print("-" * 60)
+            print("Status:", snapshot.values["status"])
+            print("Investigation round:", snapshot.values["investigation_round"],)
+            print("Next nodes:", snapshot.next)
 
-        print("\nHUMAN REVIEW")
-        print("-" * 60)
+            while "__interrupt__" in result:
+                print("\nGRAPH PAUSED FOR HUMAN REVIEW")
+                print("-" * 60)
 
-        decision = input("Decision [approve/reject/investigate_more]: ").strip().lower()
+                print("\nHUMAN REVIEW")
+                print("-" * 60)
 
-        while decision not in {"approve", "reject", "investigate_more",}:
-            print(
-                "Invalid decision. Please enter "
-                "'approve', 'reject', or 'investigate_more'."
-            )
+                decision = input("Decision [approve/reject/investigate_more]: ").strip().lower()
 
-            decision = input("Decision [approve/reject/investigate_more]: ").strip().lower()
+                while decision not in {"approve", "reject", "investigate_more",}:
+                    print(
+                        "Invalid decision. Please enter "
+                        "'approve', 'reject', or 'investigate_more'."
+                    )
 
-        feedback = input("Feedback (optional): ").strip()
+                    decision = input("Decision [approve/reject/investigate_more]: ").strip().lower()
 
-        print("\nRESUMING GRAPH")
-        print("-" * 60)
+                feedback = input("Feedback (optional): ").strip()
 
-        result = graph.invoke(
-            Command(
-                resume={
-                    "decision": decision,
-                    "feedback": feedback,
-                }
-            ),
-            config=config,
-        )
+                print("\nRESUMING GRAPH")
+                print("-" * 60)
 
-    print("\n" + "=" * 60)
-    print("FINAL STATE")
-    print("=" * 60)
+                result = await graph.ainvoke(
+                    Command(
+                        resume={
+                            "decision": decision,
+                            "feedback": feedback,
+                        }
+                    ),
+                    config=config,
+                )
 
-    print("Repository:", result["repo_name"],)
+            print("\n" + "=" * 60)
+            print("FINAL STATE")
+            print("=" * 60)
 
-    print("Issue:", result["issue_title"],)
+            print("Repository:", result["repo_name"],)
 
-    print("Files:", result["repo_files"],)
+            print("Issue:", result["issue_title"],)
 
-    print("Status:", result["status"],)
+            print("Files:", result["repo_files"],)
 
-    print("Issue type:", result["issue_type"],)
+            print("Status:", result["status"],)
 
-    print("Symptoms:", result["symptoms"],)
+            print("Issue type:", result["issue_type"],)
 
-    print("Expected:", result["expected_behavior"],)
+            print("Symptoms:", result["symptoms"],)
 
-    print("Actual:", result["actual_behavior"],)
+            print("Expected:", result["expected_behavior"],)
 
-    print("Error clues:", result["error_clues"],)
+            print("Actual:", result["actual_behavior"],)
 
-    print("Reproduction clues:", result["reproduction_clues"],)
+            print("Error clues:", result["error_clues"],)
 
-    print("Investigation action:", result["investigation_action"],)
+            print("Reproduction clues:", result["reproduction_clues"],)
 
-    print("Investigation target:", result["investigation_target"],)
+            print("Investigation action:", result["investigation_action"],)
 
-    print("Investigation reason:", result["investigation_reason"],)
+            print("Investigation target:", result["investigation_target"],)
 
-    print("Tool result:", result["tool_result"],)
+            print("Investigation reason:", result["investigation_reason"],)
 
-    print("\nInvestigation rounds:", result["investigation_round"],)
+            print("Tool result:", result["tool_result"],)
 
-    print("\nINVESTIGATION HISTORY")
-    print("-" * 60)
+            print("\nInvestigation rounds:", result["investigation_round"],)
 
-    for index, observation in enumerate(result["investigation_history"], start=1,):
-        print(f"\nROUND {index}")
-        print(observation)
+            print("\nINVESTIGATION HISTORY")
+            print("-" * 60)
 
-
-    print("\nROOT-CAUSE ANALYSIS")
-    print("-" * 60)
-
-    print("Hypothesis:", result["root_cause_hypothesis"],)
-
-    print("Confidence:", result["confidence"],)
-
-    print("Supporting evidence:", result["supporting_evidence"],)
-
-    print("Contradicting evidence:", result["contradicting_evidence"],)
-
-    print("Missing evidence:", result["missing_evidence"],)
-
-    print("Enough evidence:", result["enough_evidence"],)
-
-    print("Assessment:", result["evidence_assessment_reason"],)
+            for index, observation in enumerate(result["investigation_history"], start=1,):
+                print(f"\nROUND {index}")
+                print(observation)
 
 
-    print("\nFIX PLAN")
-    print("-" * 60)
+            print("\nROOT-CAUSE ANALYSIS")
+            print("-" * 60)
 
-    print("Summary:", result["fix_summary"],)
+            print("Hypothesis:", result["root_cause_hypothesis"],)
 
-    print("Files definitely to modify:", result["files_to_modify"],)
+            print("Confidence:", result["confidence"],)
 
-    print("Candidate files to modify:", result["candidate_files_to_modify"],)
+            print("Supporting evidence:", result["supporting_evidence"],)
 
-    print("Recommended changes:", result["recommended_changes"],)
+            print("Contradicting evidence:", result["contradicting_evidence"],)
 
-    print("Assumption-dependent changes:", result["assumption_dependent_changes"],)
+            print("Missing evidence:", result["missing_evidence"],)
 
-    print("Tests:", result["tests_to_add_or_update"],)
+            print("Enough evidence:", result["enough_evidence"],)
 
-    print("Risks:", result["fix_risks"],)
+            print("Assessment:", result["evidence_assessment_reason"],)
 
-    print("Open questions:", result["open_questions"],)
 
-    print("Implementation confidence:", result["implementation_confidence"],)
+            print("\nFIX PLAN")
+            print("-" * 60)
+
+            print("Summary:", result["fix_summary"],)
+
+            print("Files definitely to modify:", result["files_to_modify"],)
+
+            print("Candidate files to modify:", result["candidate_files_to_modify"],)
+
+            print("Recommended changes:", result["recommended_changes"],)
+
+            print("Assumption-dependent changes:", result["assumption_dependent_changes"],)
+
+            print("Tests:", result["tests_to_add_or_update"],)
+
+            print("Risks:", result["fix_risks"],)
+
+            print("Open questions:", result["open_questions"],)
+
+            print("Implementation confidence:", result["implementation_confidence"],)
+
+        finally:
+            await mcp_client.close()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

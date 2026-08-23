@@ -337,6 +337,8 @@ The graph was run, paused, the process restarted, and the same thread resumed.
 
 IssueTrace moved to persistent SQLite checkpointing using LangGraph `SqliteSaver`.
 
+> Post-V1 note: MCP integration later made repository execution asynchronous, so runtime checkpointing was migrated to `AsyncSqliteSaver` with `aiosqlite` while keeping the same SQLite checkpoint database.
+
 Checkpoint database:
 
 ```text
@@ -817,7 +819,127 @@ V1 intentionally does **not**:
 - create branches or pull requests,
 - automatically accept its own fix plan.
 
-Those capabilities are deferred to later phases, including MCP integration and a controlled patch/test workflow.
+MCP integration is now complete as a post-V1 capability-layer upgrade. Code modification, controlled test execution, branch creation, and pull-request creation remain deferred to a later V2 workflow.
+
+---
+
+# Post-V1 MCP Integration — Problems, Debugging, and Fixes
+
+After Milestone 10, IssueTrace kept the V1 investigation logic and retrieval behavior frozen and changed the capability boundary instead: repository investigation was moved behind a local Model Context Protocol (MCP) server.
+
+The goal was not to retune benchmark reasoning. It was to standardize how LangGraph accesses repository capabilities while preserving the evidence-producing behavior already validated in V1.
+
+## MCP SDK 2.0 migration
+
+The first learning-server example used the older `FastMCP` import path, but the installed SDK was `mcp==2.0.0`. The server was updated to:
+
+```python
+from mcp.server import MCPServer
+```
+
+The MCP Inspector then successfully discovered resources, resource templates, tools, and prompts.
+
+The v2 client models also exposed snake_case fields, including:
+
+```text
+resourceTemplates → resource_templates
+uriTemplate       → uri_template
+```
+
+## Repository MCP server
+
+A dedicated `src/issue_agent/mcp_server.py` exposes:
+
+```text
+search_repository → MCP tool: search_repo
+find_tests        → MCP tool: find_repository_tests
+read_file         → MCP resource: repo://file/{repo}/{ref}/{path}
+```
+
+The server reuses the existing V1 GitHub and historical-snapshot layer instead of reimplementing retrieval.
+
+## Resource URI encoding and default-branch reads
+
+Repository identifiers and nested file paths contain `/`, so the client URI-encodes them before resource reads.
+
+Historical refs are passed directly. Default-branch reads use the sentinel `default`, which the server translates back to `ref=None`.
+
+Both historical and default-branch reads were validated through MCP.
+
+## Persistent MCP client
+
+The first wrappers started and stopped an MCP server for every repository action. The final `IssueTraceMCPClient` instead owns one stdio transport and one `ClientSession` for the whole investigation:
+
+```text
+connect once
+→ initialize once
+→ search
+→ read file
+→ find tests
+→ further investigation
+→ close once
+```
+
+## Async LangGraph integration
+
+`execute_investigation_tool` became async and now awaits MCP operations directly. The graph moved to:
+
+```python
+await graph.ainvoke(...)
+await graph.aget_state(...)
+```
+
+This exposed a checkpointing incompatibility because synchronous `SqliteSaver` does not implement async methods. The runtime was migrated to:
+
+```text
+AsyncSqliteSaver + aiosqlite
+```
+
+while preserving the same `issuetrace_checkpoints.sqlite` database.
+
+## HITL interrupt/resume validation
+
+A multi-round run verified MCP-backed repository actions before human review. A stronger run selected `investigate_more` and successfully continued through:
+
+```text
+interrupt
+→ resume
+→ MCP read_file
+→ MCP search_repository
+→ evidence reassessment
+→ second human-review pause
+```
+
+This confirmed that one MCP session can remain usable across LangGraph interrupt/resume within the same process.
+
+## Final MCP architecture
+
+```text
+LangGraph Investigation Workflow
+           ↓
+Persistent IssueTraceMCPClient
+           ↓  stdio
+IssueTrace Repository MCP Server
+   ├── Tool: search_repo
+   ├── Tool: find_repository_tests
+   └── Resource: repo://file/{repo}/{ref}/{path}
+           ↓
+Existing GitHub / Historical Snapshot Layer
+```
+
+Checkpoint/runtime architecture:
+
+```text
+AsyncSqliteSaver
+      ↓
+async LangGraph execution
+      ↓
+persistent MCP session
+      ↓
+HITL interrupt / resume
+```
+
+The key result is that MCP changed how IssueTrace accesses repository capabilities without changing the frozen V1 retrieval behavior, evidence model, or bounded investigation policy.
 
 ---
 

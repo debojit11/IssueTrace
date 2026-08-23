@@ -4,7 +4,7 @@ IssueTrace is a LangGraph-based multi-agent system for investigating open-source
 
 It is designed to behave less like a chatbot and more like a software-engineering investigation workflow: understand the issue, inspect the repository, gather evidence, adapt the investigation, form and challenge root-cause hypotheses, and produce a fix plan for human review.
 
-> **Status: V1 complete.** Milestones 1–10 are finished. The next phase is MCP integration, followed later by controlled patch/test capabilities.
+> **Status: V1 complete + MCP integration complete.** Milestones 1–10 are finished, and repository investigation is now routed through a persistent local MCP server. Controlled patch/test capabilities remain future work.
 
 ---
 
@@ -338,6 +338,15 @@ Investigation Planner
   ↓
 Repository Investigator
   ↓
+Persistent MCP Client
+  ↓
+Repository MCP Server
+  ├── Tool: search_repository
+  ├── Tool: find_tests
+  └── Resource: repo://file/{repo}/{ref}/{path}
+  ↓
+GitHub REST / Exact-Ref Snapshot Layer
+  ↓
 Root-Cause Analyst
   ↓
 Evidence Assessment
@@ -357,6 +366,60 @@ Evidence Assessment
       ├── Approve
       ├── Investigate More
       └── Reject
+```
+
+---
+
+## MCP Integration
+
+IssueTrace now exposes its repository investigation layer through the Model Context Protocol (MCP) instead of calling every repository capability directly from the LangGraph node.
+
+```text
+LangGraph
+   ↓
+Persistent IssueTrace MCP Client
+   ↓  stdio
+IssueTrace Repository MCP Server
+   ├── search_repo            (tool)
+   ├── find_repository_tests  (tool)
+   └── repo://file/...        (resource template)
+   ↓
+Existing GitHub / historical snapshot layer
+```
+
+### Capability mapping
+
+| Investigation action | MCP primitive | Server capability |
+|---|---|---|
+| `search_repository` | Tool | `search_repo` |
+| `find_tests` | Tool | `find_repository_tests` |
+| `read_file` | Resource | `repo://file/{repo}/{ref}/{path}` |
+
+Repository names and nested file paths are URI-encoded by the client. Historical SHAs/tags are passed directly, while the sentinel `default` represents a default-branch read and is translated back to `ref=None` inside the MCP server.
+
+### Persistent MCP lifecycle
+
+The final client keeps one MCP session alive for the whole investigation:
+
+```text
+connect once
+→ initialize once
+→ search / read / find tests
+→ human-review interrupt
+→ resume investigation
+→ close once
+```
+
+The same session was verified to survive a LangGraph `interrupt` → `investigate_more` → resume cycle.
+
+### Async LangGraph + checkpointing
+
+Because repository execution now awaits MCP calls, `execute_investigation_tool` is asynchronous and the graph uses `ainvoke()` / `aget_state()`.
+
+Persistent checkpointing therefore uses `AsyncSqliteSaver` with `aiosqlite` instead of the earlier synchronous `SqliteSaver`. The checkpoint database remains:
+
+```text
+issuetrace_checkpoints.sqlite
 ```
 
 ---
@@ -605,12 +668,13 @@ Provider choice is not hard-coded into the graph architecture.
 - Python 3.12+
 - LangGraph
 - LangChain
+- MCP Python SDK 2.0
 - Pydantic
 - httpx
 - python-dotenv
 - uv
 - Hatchling
-- SQLite
+- SQLite / aiosqlite
 - GitHub REST API
 - GitHub codeload/archive snapshots for historical evaluation
 
@@ -626,6 +690,8 @@ open-source-issue-agent/
 │       ├── github_client.py
 │       ├── graph.py
 │       ├── llm.py
+│       ├── mcp_client.py
+│       ├── mcp_server.py
 │       ├── mock_data.py
 │       ├── models.py
 │       ├── state.py
@@ -704,20 +770,22 @@ uv run python test_tools.py
 - [x] Milestone 9 — Persistent SQLite checkpointing
 - [x] Milestone 10 — Historical multi-issue evaluation and retrieval redesign
 
-### Next Phase — MCP
+### MCP Phase — Complete
 
-The next roadmap phase introduces:
+- [x] MCP architecture
+- [x] MCP resources
+- [x] MCP tools
+- [x] MCP prompts
+- [x] MCP lifecycle
+- [x] local MCP server
+- [x] persistent MCP client
+- [x] LangGraph + MCP integration
+- [x] async SQLite checkpointing with `AsyncSqliteSaver`
+- [x] MCP session reuse across human-review interrupt/resume
 
-- MCP architecture
-- MCP resources
-- MCP tools
-- MCP prompts
-- MCP lifecycle
-- local MCP server
-- MCP client
-- LangGraph + MCP integration
+### Next Phase — Controlled V2
 
-After MCP, IssueTrace can evolve toward a controlled V2 workflow with patch generation, test execution, and human-approved repository changes.
+IssueTrace can now evolve toward a controlled workflow with patch generation, targeted test execution, patch/test evidence review, human approval before repository changes, and optional branch / pull-request creation later.
 
 ---
 

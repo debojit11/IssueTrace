@@ -28,3 +28,8 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# checkpoint db
+issuetrace_checkpoints.sqlite
+issuetrace_checkpoints.sqlite-shm
+issuetrace_checkpoints.sqlite-wal
