@@ -4,7 +4,7 @@ IssueTrace is a LangGraph-based multi-agent system for investigating open-source
 
 It is designed to behave less like a chatbot and more like a software-engineering investigation workflow: understand the issue, inspect the repository, gather evidence, adapt the investigation, form and challenge root-cause hypotheses, and produce a fix plan for human review.
 
-> **Status: V1 complete + MCP integration complete.** Milestones 1–10 are finished, and repository investigation is now routed through a persistent local MCP server. Controlled patch/test capabilities remain future work.
+> **Status: V1 complete + MCP integration complete + V2 Milestones 1–5 complete.** IssueTrace now strengthens fix plans with constraint discovery and strategy evaluation, generates evidence-grounded patch proposals, materializes exact historical repository snapshots into isolated workspaces, applies validated patches there, and can execute grounded pytest targets through a controlled runner. V2 Milestone 6 (patch evaluation + regression analysis) is next.
 
 ---
 
@@ -350,23 +350,49 @@ GitHub REST / Exact-Ref Snapshot Layer
 Root-Cause Analyst
   ↓
 Evidence Assessment
-  ├── Insufficient + Budget Remaining
-  │        ↓
-  │   Investigation Planner
-  │
-  ├── Insufficient + Budget Exhausted
-  │        ↓
-  │   Inconclusive Investigation
-  │
+  ├── Insufficient + Budget Remaining → Investigation Planner
+  ├── Insufficient + Budget Exhausted → Inconclusive Investigation
   └── Sufficient
            ↓
-        Fix Planner
+     Constraint Analysis
            ↓
-      Human-in-the-Loop
-      ├── Approve
+   Fix Strategy Evaluation
+           ↓
+      Draft Fix Plan
+           ↓
+      Fix Plan Audit
+      ├── Evidence gap → bounded investigation
+      ├── Plan problem → bounded revision
+      ├── Approved
+      └── Budget exhausted
+           ↓
+      Human Review
       ├── Investigate More
-      └── Reject
+      ├── Reject
+      └── Approve
+           ↓
+   Patch Proposal Generation
+           ↓
+ Deterministic Diff Construction
+           ↓
+      Patch Validation
+           ↓
+        Test Planning
+      ├── No grounded target → END
+      └── Grounded target
+               ↓
+     Prepare Test Execution
+               ↓
+  Exact-Ref Isolated Workspace
+               ↓
+      Apply Validated Patch
+               ↓
+ Controlled Pytest Execution
+               ↓
+              END
 ```
+
+V2 still does not modify the original repository checkout. Patch application and test execution happen only inside an isolated temporary workspace materialized from the exact repository ref investigated by the agent.
 
 ---
 
@@ -629,19 +655,107 @@ This connected the issue symptom to the actual rendering code and allowed the ag
 
 ---
 
+## Controlled V2 — Milestones 1–5
+
+V2 extends the frozen V1 investigation system without changing the validated V1 retrieval philosophy.
+
+The design goal is:
+
+```text
+deeper reasoning
+→ safer fix plan
+→ evidence-grounded patch
+→ isolated validation
+→ test evidence
+→ human-controlled next steps
+```
+
+### V2 Milestone 1 — Constraint / Invariant Discovery
+
+Before choosing a fix, IssueTrace now extracts confirmed invariants, inferred constraints, compatibility requirements, preservation requirements, risky assumptions, additional evidence needed, and confidence. Constraint analysis is grounded only in inspected repository evidence.
+
+### V2 Milestone 2 — Fix Strategy Evaluation
+
+IssueTrace compares candidate implementation strategies before producing the final plan. It records candidate strategies, rejected strategies, the selected strategy, selection reason, unresolved risks, and confidence.
+
+### V2 Milestone 3 — Hardened Fix Planner
+
+The fix planner is audited before human review:
+
+```text
+Constraint Analysis
+→ Strategy Evaluation
+→ Draft Fix Plan
+→ Fix Plan Audit
+   ├── plan problem → bounded revision
+   ├── evidence problem → bounded investigation
+   ├── approved → Human Review
+   └── budget exhausted → Human Review
+```
+
+The audit checks unsupported modification files, unsupported implementation details, scope expansion, violated constraints, missing risks/questions, confidence mismatch, and whether more investigation is required.
+
+A key safety rule is preserved: human approval of a fix plan is not permission to modify candidate files. Only `files_to_modify` are writable patch targets.
+
+### V2 Milestone 4 — Patch Generation
+
+The first patch generator let the LLM emit raw unified diffs. Runtime validation exposed malformed hunk headers and invalid hunk serialization, so the architecture was hardened.
+
+The final flow is:
+
+```text
+LLM proposes exact original snippet + exact replacement snippet
+→ IssueTrace verifies the original snippet occurs exactly once
+→ IssueTrace deterministically constructs a unified diff
+→ structural validation
+→ semantic validation
+```
+
+The structural validator checks exact file headers, hunk-header syntax, hunk-body prefixes, hunk line counts, and one-file scope. For `fastapi/typer` #1787, the hardened generator produced the exact missing-return fix in `typer/core.py`.
+
+### V2 Milestone 5 — Controlled Test Execution
+
+Validated patches can now be tested inside an isolated exact-ref repository workspace.
+
+```text
+exact investigated ref
+→ full GitHub codeload archive
+→ temporary workspace
+→ structural re-validation
+→ git apply --check
+→ apply patch only in temp workspace
+→ controlled pytest execution
+```
+
+The LLM selects only logical repository test targets; it never emits the shell command. Existing tests are preferred, and when no suitable existing test is grounded in repository evidence, execution is skipped rather than inventing a test.
+
+The executor constructs `<current Python> -m pytest <validated targets>` deterministically with `shell=False`, workspace-bound path validation, timeout enforcement, and captured stdout/stderr/exit code. It does not install project dependencies automatically.
+
+Smoke tests verified `skipped_no_test_targets`, `passed`, `failed`, and `timed_out` outcomes.
+
+---
+
 ## Safety
 
-V1 deliberately stays conservative:
+IssueTrace keeps write-oriented V2 capabilities deliberately constrained:
 
-- read-only repository investigation
-- bounded investigation loops
+- bounded repository investigation
 - no arbitrary shell execution
+- no LLM-generated executable commands
 - no automatic dependency installation
-- no automatic code changes
-- no automatic test execution against unknown repositories
-- no PR creation
-- no destructive repository actions
-- human review before future write-oriented capabilities
+- no writes to the original/historical retrieval snapshot
+- patch generation only for confirmed `files_to_modify`
+- `candidate_files_to_modify` are not writable
+- deterministic structural patch validation
+- `git apply --check` before isolated patch application
+- exact-ref temporary workspaces for runtime validation
+- controlled pytest execution with validated repository targets
+- explicit timeout and captured execution evidence
+- no automatic branch creation
+- no automatic pull-request creation
+- no automatic self-approval of a patch
+
+V1 repository investigation remains read-only. V2 patch application is currently limited to disposable test workspaces.
 
 ---
 
@@ -676,7 +790,10 @@ Provider choice is not hard-coded into the graph architecture.
 - Hatchling
 - SQLite / aiosqlite
 - GitHub REST API
-- GitHub codeload/archive snapshots for historical evaluation
+- GitHub codeload/archive snapshots for historical evaluation and isolated V2 workspaces
+- Python `difflib` for deterministic unified-diff generation
+- Git CLI (`git apply --check` / `git apply --no-index`) for isolated patch validation/application
+- pytest for controlled targeted test execution
 
 ---
 
@@ -694,18 +811,22 @@ open-source-issue-agent/
 │       ├── mcp_server.py
 │       ├── mock_data.py
 │       ├── models.py
+│       ├── patch_utils.py
 │       ├── state.py
+│       ├── test_runner.py
 │       └── tools.py
 ├── docs/
-│   └── V1_MILESTONES_DEBUGGING.md
+│   ├── V1_MILESTONES_DEBUGGING.md
+│   └── V2_MILESTONES_DEBUGGING.md
 ├── main.py
-├── test_tools.py
 ├── pyproject.toml
 ├── uv.lock
 ├── .env
 ├── .gitignore
 └── README.md
 ```
+
+Local inspection/debug helpers and the SQLite checkpoint database are intentionally kept out of version control.
 
 ---
 
@@ -749,15 +870,12 @@ Run IssueTrace:
 uv run python main.py
 ```
 
-Run repository tool checks:
-
-```bash
-uv run python test_tools.py
-```
 
 ---
 
 ## Roadmap
+
+### V1 — Complete
 
 - [x] Milestone 1 — Project skeleton and graph state
 - [x] Milestone 2 — Structured issue triage
@@ -783,28 +901,42 @@ uv run python test_tools.py
 - [x] async SQLite checkpointing with `AsyncSqliteSaver`
 - [x] MCP session reuse across human-review interrupt/resume
 
-### Next Phase — Controlled V2
+### V2 — Controlled Patch/Test Workflow
 
-IssueTrace can now evolve toward a controlled workflow with patch generation, targeted test execution, patch/test evidence review, human approval before repository changes, and optional branch / pull-request creation later.
+- [x] V2 M1 — Constraint / Invariant Discovery
+- [x] V2 M2 — Fix Strategy Evaluation
+- [x] V2 M3 — Hardened Fix Planner
+- [x] V2 M4 — Patch Generation
+- [x] V2 M5 — Controlled Test Execution
+- [ ] V2 M6 — Patch Evaluation + Regression Analysis
+- [ ] V2 M7 — Human Review of Patch/Test Evidence
+- [ ] V2 M8 — Planner + Investigation Budget Improvements
+- [ ] V2 M9 — Evidence Sufficiency Calibration
+- [ ] V2 M10 — Optional Branch / PR Workflow
 
 ---
 
-## V1 Known Limitations
+## Current Known Limitations
 
-1. **Fix-plan quality can lag root-cause quality.** The agent may identify the correct failure mechanism but miss broader production constraints.
-2. **The investigation loop is bounded.** Complex issues may remain inconclusive within the configured round budget.
-3. **Historical repository snapshots focus on searchable text/source files.** Large binary assets and non-text artifacts are intentionally excluded.
-4. **V1 does not execute project code.** Dynamic/runtime confirmation is deferred to later controlled test/patch capabilities.
-5. **Issue comments are excluded during historical evaluation.** This reduces post-fix leakage but can remove legitimate behavioral clues available to a real maintainer.
+1. **Root-cause quality can still exceed production-fix quality.** Constraint discovery and strategy evaluation reduce this gap, but broader maintainer-specific invariants can still be missed.
+2. **The investigation loop remains bounded.** Complex issues may remain inconclusive within the configured round budget.
+3. **Historical search snapshots intentionally prioritize searchable text/source files.** V2 test workspaces use the full exact-ref archive, but investigation retrieval still excludes large binary/non-text content.
+4. **Controlled test execution currently targets pytest-style Python tests.** Cross-language runners and repository-specific policies are not yet generalized.
+5. **IssueTrace does not install project dependencies automatically.** Missing dependencies are captured as execution evidence rather than silently installed.
+6. **A missing grounded existing test causes a safe skip.** V2 M5 does not synthesize and write new tests merely to force execution.
+7. **Patch evaluation/regression reasoning is not yet implemented.** Raw execution evidence is captured in M5; interpretation belongs to V2 M6.
+8. **No branch or pull-request workflow exists yet.** Repository writes outside disposable test workspaces remain deferred.
+9. **Issue comments are excluded during historical evaluation.** This reduces post-fix leakage but can remove legitimate behavioral clues available to a real maintainer.
 
 ---
 
 ## Engineering Notes
 
-A detailed milestone-by-milestone record of problems, debugging steps, failed approaches, and fixes is available in:
+Detailed engineering records are split by major version to keep the documentation readable:
 
 ```text
 docs/V1_MILESTONES_DEBUGGING.md
+docs/V2_MILESTONES_DEBUGGING.md
 ```
 
 ---

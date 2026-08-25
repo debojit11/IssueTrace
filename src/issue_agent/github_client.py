@@ -3,15 +3,69 @@ from dotenv import load_dotenv
 import os
 import io
 import zipfile
+import tempfile
+from pathlib import Path
 
 
 _historical_snapshot_cache: dict[tuple[str, str], dict[str, str],] = {}
-
+_historical_archive_cache: dict[tuple[str, str], bytes,] = {}
 
 load_dotenv()
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+
+
+def get_repository_archive(repo_url: str, ref: str,) -> bytes:
+    """
+    Download the full GitHub repository archive for an exact ref.
+
+    The raw ZIP bytes are cached in memory for the lifetime of the process.
+    """
+
+    cache_key = (repo_url, ref)
+
+    if cache_key in _historical_archive_cache:
+        return _historical_archive_cache[cache_key]
+
+    owner, repo = parse_repo_url(repo_url)
+
+    url = (
+        f"https://codeload.github.com/"
+        f"{owner}/{repo}/zip/{ref}"
+    )
+
+    response = httpx.get(url, timeout=60.0, follow_redirects=True,)
+    response.raise_for_status()
+
+    archive_bytes = response.content
+
+    _historical_archive_cache[cache_key] = archive_bytes
+
+    return archive_bytes
+
+
+def materialize_repository_workspace(repo_url: str, ref: str,) -> str:
+    """
+    Extract the full repository snapshot for an exact ref into
+    a new isolated temporary workspace.
+
+    Returns the path to the extracted repository root.
+    """
+
+    archive_bytes = get_repository_archive(repo_url, ref,)
+
+    workspace_dir = Path(tempfile.mkdtemp(prefix="issuetrace-test-"))
+
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        archive.extractall(workspace_dir)
+
+    extracted_roots = [path for path in workspace_dir.iterdir() if path.is_dir()]
+
+    if len(extracted_roots) != 1:
+        raise RuntimeError("Expected exactly one repository root inside GitHub archive.")
+
+    return str(extracted_roots[0])
 
 
 def get_repository_snapshot(repo_url: str, ref: str,) -> dict[str, str]:
@@ -27,12 +81,7 @@ def get_repository_snapshot(repo_url: str, ref: str,) -> dict[str, str]:
     if cache_key in _historical_snapshot_cache:
         return _historical_snapshot_cache[cache_key]
 
-    owner, repo = parse_repo_url(repo_url)
-
-    url = f"https://codeload.github.com/{owner}/{repo}/zip/{ref}"
-
-    response = httpx.get(url, timeout=60.0, follow_redirects=True,)
-    response.raise_for_status()
+    archive_bytes = get_repository_archive(repo_url, ref,)
 
     searchable_extensions = {
         ".py",
@@ -78,7 +127,7 @@ def get_repository_snapshot(repo_url: str, ref: str,) -> dict[str, str]:
 
     files: dict[str, str] = {}
 
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
         for member in archive.infolist():
             if member.is_dir():
                 continue

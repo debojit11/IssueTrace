@@ -6,9 +6,9 @@ import asyncio
 
 async def main():
     initial_state = {
-        "repo_url": "https://github.com/vercel-labs/skills",
-        "repo_ref": "65658a84d05961bbd0e2ea1afedb976946131315",
-        "issue_number": 1808,
+        "repo_url": "https://github.com/fastapi/typer",
+        "repo_ref": "959a356fec72cedcfd4ee3f84790789f8e961989",
+        "issue_number": 1787,
         "evaluation_mode": True,
 
         "issue_title": "",
@@ -57,13 +57,21 @@ async def main():
         "candidate_files_to_modify": [],
         "inspected_files": [],
 
+        "fix_plan_revision_round": 0,
+        "max_fix_plan_revisions": 2,
+
+        "fix_plan_investigation_round": 0,
+        "max_fix_plan_investigations": 2,
+
         "review_decision": "",
         "review_feedback": "",
 
         "status": "started",
     }
 
-    config = {"configurable": {"thread_id": "skills-1808-mcp-final-check-1",}}
+    config = {"configurable": {"thread_id": "typer-1787-v2-patch-8",}}
+
+    resume = False
 
     async with AsyncSqliteSaver.from_conn_string("issuetrace_checkpoints.sqlite") as checkpointer:
         graph = builder.compile(checkpointer=checkpointer,)
@@ -71,7 +79,8 @@ async def main():
         await mcp_client.connect()
 
         try:
-            result = await graph.ainvoke( initial_state, config=config,)
+            graph_input = None if resume else initial_state
+            result = await graph.ainvoke( graph_input, config=config,)
 
             snapshot = await graph.aget_state(config)
 

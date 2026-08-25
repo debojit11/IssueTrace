@@ -33,3 +33,14 @@ Thumbs.db
 issuetrace_checkpoints.sqlite
 issuetrace_checkpoints.sqlite-shm
 issuetrace_checkpoints.sqlite-wal
+
+
+# Local debugging / inspection helpers
+inspect_graph_exports.py
+inspect_mcp_search.py
+inspect_patch_state.py
+inspect_search.py
+inspect_test_plan.py
+test_controlled_runner.py
+test_execute_node.py
+test_tools.py

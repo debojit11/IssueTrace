@@ -41,7 +41,7 @@ cerebras_model = ChatOpenAI(
     api_key=os.getenv("CEREBRAS_API_KEY"),
     base_url="https://api.cerebras.ai/v1",
     temperature=0,
-    max_tokens=4096,
+    max_tokens=8192,
 )
 
 
