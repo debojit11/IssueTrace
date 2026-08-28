@@ -64,26 +64,119 @@ A repository search result is only a candidate. It becomes implementation eviden
 ## Architecture
 
 ```text
-LangGraph
-  ├── Issue Triage
-  ├── Investigation Planner
-  ├── Root-Cause Analyst
-  ├── Evidence Assessor
-  ├── Constraint Analyzer
-  ├── Fix Strategy Evaluator
-  ├── Fix Planner + Audit
-  ├── Human Review
-  ├── Patch Generator / Validator
-  ├── Test Planner / Controlled Runner
-  ├── Patch Evaluation
-  └── Human Patch Review
-
-Repository access
-  └── Persistent MCP client
-      └── IssueTrace MCP server
-          ├── search_repo
-          ├── find_repository_tests
-          └── repo://file/{repo}/{ref}/{path}
+┌──────────────────────────────┐
+│      GitHub Issue Input      │
+│  repository URL + issue ID  │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│         Issue Triage         │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│   Investigation Planner      │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│   Repository Investigation   │
+│  search / read / find tests  │
+└──────────────┬───────────────┘
+               │
+               │ via persistent MCP client
+               ▼
+┌──────────────────────────────┐
+│      IssueTrace MCP Server   │
+│                              │
+│  • search_repo               │
+│  • find_repository_tests     │
+│  • repo://file/{repo}/{ref}  │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│ GitHub API / Historical Ref  │
+│ exact-ref snapshot + cache   │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│      Root-Cause Analyst      │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│      Evidence Assessor       │
+└──────────────┬───────────────┘
+               │
+        ┌──────┴───────┐
+        │              │
+        │ insufficient │ sufficient
+        │              │
+        ▼              ▼
+┌──────────────────┐  ┌──────────────────────────────┐
+│ Replan / Inspect │  │ Constraint / Invariant       │
+│ more evidence    │  │ Analysis                     │
+└─────────┬────────┘  └──────────────┬───────────────┘
+          │                           │
+          └───────────────┐           ▼
+                          │  ┌──────────────────────────────┐
+                          │  │ Fix Strategy Evaluation      │
+                          │  └──────────────┬───────────────┘
+                          │                 │
+                          │                 ▼
+                          │  ┌──────────────────────────────┐
+                          │  │ Draft Fix Plan               │
+                          │  └──────────────┬───────────────┘
+                          │                 │
+                          │                 ▼
+                          │  ┌──────────────────────────────┐
+                          │  │ Fix Plan Audit               │
+                          │  └──────────────┬───────────────┘
+                          │                 │
+                          │        ┌────────┴─────────┐
+                          │        │                  │
+                          │        │ evidence gap     │ plan ready
+                          │        │                  │
+                          └────────┘                  ▼
+                                         ┌──────────────────────────────┐
+                                         │ Human Fix-Plan Review        │
+                                         └──────────────┬───────────────┘
+                                                        │ approved
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Patch Proposal               │
+                                         │ exact snippet replacement    │
+                                         └──────────────┬───────────────┘
+                                                        │
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Deterministic Diff Build     │
+                                         │ + Patch Validation           │
+                                         └──────────────┬───────────────┘
+                                                        │
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Controlled Test Planning     │
+                                         └──────────────┬───────────────┘
+                                                        │
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Isolated Exact-Ref Workspace │
+                                         │ apply patch + run pytest     │
+                                         └──────────────┬───────────────┘
+                                                        │
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Patch / Regression Analysis  │
+                                         └──────────────┬───────────────┘
+                                                        │
+                                                        ▼
+                                         ┌──────────────────────────────┐
+                                         │ Human Patch Review           │
+                                         └──────────────────────────────┘
 ```
 
 Historical repository search downloads the exact ref once, caches the snapshot, and performs local content/symbol search. Full exact-ref archives are used for isolated patch/test workspaces.
