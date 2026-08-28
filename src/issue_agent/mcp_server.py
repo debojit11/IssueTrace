@@ -16,9 +16,7 @@ def search_repo(repo_url: str, query: str, ref: str | None = None, limit: int = 
     """
 
     if ref:
-        tree = get_repository_tree(repo_url, ref=ref,)
-
-        return search_repository_at_ref(repo_url, ref, query, tree["files"], limit=limit,)
+        return search_repository_at_ref(repo_url, ref, query, limit=limit,)
 
     return search_repository(repo_url, query,)
 

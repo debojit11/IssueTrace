@@ -57,7 +57,12 @@ def find_tests(repo_url: str, query: str, repo_files: list[str],) -> list[str]:
 
 
 
-def search_repository_at_ref(repo_url: str, ref: str, query: str, repo_files: list[str], limit: int = 10,) -> list[str]:
+def search_repository_at_ref(
+    repo_url: str,
+    ref: str,
+    query: str,
+    limit: int = 10,
+) -> list[str]:
     """
     Search repository contents at an exact historical ref.
 
@@ -123,10 +128,41 @@ def search_repository_at_ref(repo_url: str, ref: str, query: str, repo_files: li
             or "/docs_src/" in path_lower
         )
 
+        exact_content_match = (
+            bool(query_lower)
+            and query_lower in content_lower
+        )
+
+        exact_path_match = (
+            bool(query_lower)
+            and query_lower in path_lower
+        )
+
+        matching_terms = [
+            term
+            for term in query_terms
+            if term in content_lower
+            or term in path_lower
+        ]
+
+        # A file must actually match the query.
+        # Source-file status is only a ranking preference.
+        if (
+            not exact_content_match
+            and not exact_path_match
+            and not matching_terms
+        ):
+            continue
+
         score = 0
 
-        # Prefer implementation code.
-        if is_source_file and not is_test_file and not is_docs_file:
+        # Prefer implementation code, but only after establishing
+        # that the file genuinely matches the query.
+        if (
+            is_source_file
+            and not is_test_file
+            and not is_docs_file
+        ):
             score += 100
 
         if is_test_file:
@@ -135,63 +171,91 @@ def search_repository_at_ref(repo_url: str, ref: str, query: str, repo_files: li
         if is_docs_file:
             score -= 50
 
-        # Exact query in source.
-        if query_lower and query_lower in content_lower:
+        if exact_content_match:
             score += 100
 
-        # Exact query in path.
-        if query_lower and query_lower in path_lower:
+        if exact_path_match:
             score += 80
 
-        # Individual query terms.
-        for term in query_terms:
+        for term in matching_terms:
             if term in content_lower:
                 score += 20
 
             if term in path_lower:
                 score += 10
 
-        if score <= 0:
-            continue
-
-        # Find the most useful matching line.
         lines = content.splitlines()
 
         best_line_index = None
+        best_line_score = -1
 
-        # First preference: exact full-query match.
-        if query_lower:
-            for index, line in enumerate(lines):
-                if query_lower in line.lower():
-                    best_line_index = index
-                    break
+        for index, line in enumerate(lines):
+            line_lower = line.lower()
+            line_score = 0
 
-        # Fallback: first line containing any query term.
-        if best_line_index is None:
-            for index, line in enumerate(lines):
-                line_lower = line.lower()
+            if query_lower and query_lower in line_lower:
+                line_score += 100
+
+            for term in query_terms:
+                if term in line_lower:
+                    line_score += 10
+
+            stripped = line_lower.strip()
+
+            # Prefer symbol definitions over ordinary references.
+            if query_terms:
+                last_term = query_terms[-1]
+
+                definition_patterns = (
+                    f"class {last_term}",
+                    f"def {last_term}",
+                    f"function {last_term}",
+                    f"interface {last_term}",
+                    f"struct {last_term}",
+                    f"enum {last_term}",
+                )
 
                 if any(
-                    term in line_lower
-                    for term in query_terms
+                    pattern in stripped
+                    for pattern in definition_patterns
                 ):
-                    best_line_index = index
-                    break
+                    line_score += 150
+
+            if line_score > best_line_score:
+                best_line_score = line_score
+                best_line_index = index
+
+        # Reward a file containing a strong symbol-definition line.
+        if best_line_score >= 150:
+            score += 150
 
         snippet = ""
 
-        if best_line_index is not None:
-            start = max(0, best_line_index - 1)
-            end = min(len(lines), best_line_index + 2)
+        if (
+            best_line_index is not None
+            and best_line_score > 0
+        ):
+            start = max(
+                0,
+                best_line_index - 1,
+            )
+
+            end = min(
+                len(lines),
+                best_line_index + 2,
+            )
 
             snippet_lines = []
 
             for line_number in range(start, end):
                 snippet_lines.append(
-                    f"{line_number + 1}: {lines[line_number].strip()}"
+                    f"{line_number + 1}: "
+                    f"{lines[line_number].strip()}"
                 )
 
-            snippet = "\n".join(snippet_lines)
+            snippet = "\n".join(
+                snippet_lines
+            )
 
         scored_matches.append(
             (

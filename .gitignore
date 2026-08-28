@@ -44,3 +44,4 @@ inspect_test_plan.py
 test_controlled_runner.py
 test_execute_node.py
 test_tools.py
+test_qwen_triage.py

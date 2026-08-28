@@ -8,9 +8,15 @@ from langchain_openai import ChatOpenAI
 load_dotenv()
 
 
-groq_model = ChatGroq(
+groq_gpt_oss_model = ChatGroq(
     model="openai/gpt-oss-120b",
     temperature=0,
+)
+
+groq_qwen_model = ChatGroq(
+    model="qwen/qwen3.8-27b",
+    temperature=0,
+    reasoning_effort="none",
 )
 
 
@@ -42,7 +48,9 @@ cerebras_model = ChatOpenAI(
     base_url="https://api.cerebras.ai/v1",
     temperature=0,
     max_tokens=8192,
+    reasoning_effort="medium",
 )
 
 
+# Default / heavy workload
 model = cerebras_model

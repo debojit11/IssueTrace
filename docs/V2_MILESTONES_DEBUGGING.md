@@ -16,8 +16,8 @@ deeper reasoning
 
 At the time of this document:
 
-- V2 Milestones 1–5 are complete.
-- Milestone 6 — Patch Evaluation + Regression Analysis — is next.
+- V2 Milestones 1–8 are complete.
+- Milestone 9 — Evidence Sufficiency Calibration — is next.
 - Branch / pull-request creation remains deferred to Milestone 10.
 
 The guiding safety principle is that adding write-oriented capabilities must not weaken the evidence discipline established in V1.
@@ -1121,43 +1121,24 @@ Milestone 5 is complete.
 
 ## Status
 
-**Next milestone — not yet implemented.**
+**Complete.**
 
 ## Goal
 
-Interpret the raw patch/test evidence produced by M5.
+Interpret raw patch/test execution evidence without collapsing `test passed` into `patch is production-safe`.
 
-M5 intentionally stops at:
+Patch evaluation considers the proposed change, test coverage, execution result, unresolved risks, likely regressions, and whether the available runtime evidence is actually meaningful.
 
-```text
-what ran?
-what was the exit code?
-what did stdout/stderr contain?
-did it pass, fail, timeout, or skip?
-```
-
-M6 should reason about:
-
-- whether the selected tests meaningfully cover the changed behavior,
-- whether a failure is caused by the proposed patch or by environment/dependency problems,
-- whether the patch introduces likely regressions,
-- whether passing targeted tests provide enough confidence,
-- what additional tests or evidence are still required,
-- whether the patch should advance to human patch/test review.
-
-M6 must not collapse:
+## Result
 
 ```text
-test passed
+validated patch
+→ controlled test evidence
+→ patch / regression evaluation
+→ human patch review
 ```
 
-into:
-
-```text
-patch is production-safe
-```
-
-without considering coverage and regression risk.
+A skipped test, missing dependency, timeout, or narrowly targeted passing test remains distinguishable from strong regression evidence.
 
 ---
 
@@ -1165,23 +1146,25 @@ without considering coverage and regression risk.
 
 ## Status
 
-Planned.
+**Complete.**
 
 ## Goal
 
-Present the human reviewer with:
+Give the human reviewer a second decision point after patch generation and runtime evidence.
 
-- approved fix plan,
-- concrete generated patch,
-- patch validation evidence,
-- test-selection rationale,
-- exact test command,
-- stdout/stderr,
-- pass/fail/timeout/skip outcome,
-- M6 regression analysis,
-- unresolved risks.
+The review receives the validated patch, test-selection rationale, execution outcome, regression analysis, and unresolved risks.
 
-The reviewer, not the model, should decide whether the workflow may proceed toward repository-level write actions.
+## Result
+
+The second human-review branch was integrated and validated end-to-end on the Typer benchmark.
+
+```text
+human approval of fix plan
+≠
+human approval of patch/test evidence
+```
+
+This prevents an earlier planning approval from becoming blanket authorization for later repository actions.
 
 ---
 
@@ -1189,21 +1172,134 @@ The reviewer, not the model, should decide whether the workflow may proceed towa
 
 ## Status
 
-Planned.
+**Complete.**
 
 ## Goal
 
-Improve bounded planning efficiency without tuning specifically to the existing benchmark cases.
+Improve bounded investigation efficiency without encoding benchmark-specific behavior.
 
-Known areas include:
+M8 focused on planner/retrieval handoff, audit-investigation routing, budget semantics, and avoiding repeated discovery work.
 
-- better use of newly discovered candidates before budget exhaustion,
-- smarter allocation of additional evidence rounds,
-- reducing redundant planner calls,
-- preserving evidence quality while controlling prompt growth,
-- improving the point at which the graph escalates from investigation to uncertainty.
+## Audit-investigation routing
 
-This milestone should remain benchmark-general rather than encoding Typer/Dockhand/Skills-specific rules.
+Fix-plan audits can request additional repository evidence. Those requests now activate explicit audit-investigation state:
+
+```text
+audit_investigation_active
+```
+
+`prepare_audit_investigation()` extends both tool-action and successful-read budgets by a small bounded amount.
+
+During an active audit investigation, root-cause sufficiency does not immediately terminate the loop. The graph continues until the audit evidence budget is consumed or the audit objective is otherwise resolved.
+
+Normal investigation semantics remain unchanged: outside audit mode, sufficient evidence still wins before budget exhaustion.
+
+## Audit context
+
+Machine-generated audit requests are treated as an explicit investigation objective instead of being inferred from generic reviewer feedback.
+
+During audit investigation the planner is told:
+
+```text
+goal != prove the root cause again
+goal == gather the additional evidence requested by the fix-plan audit
+```
+
+This reduced drift back into already-established root-cause questions.
+
+## Search → read progression
+
+The planner retains search-result candidates in `last_search_candidate_files`.
+
+After a repository search, the graph prefers consuming a useful candidate before performing unnecessary rediscovery. It deliberately does **not** force candidate index `0`: ranking is useful but not infallible.
+
+The planner chooses among valid ranked candidates using the current evidence gap and the previous search target. The previous search query is included so an exact symbol search such as `class TyperOption` can favor a definition/implementation file over an import-only or parser reference.
+
+## Exact-path and duplicate safeguards
+
+M8 preserves deterministic validation around planner output:
+
+- exact uninspected paths named in evidence/audit requests are preferred,
+- already-inspected files are not reread,
+- failed read targets are not retried,
+- exact duplicate repository searches are blocked,
+- invalid or invented read targets cannot escape final validation.
+
+## Query normalization
+
+Repository search normalization was added for common class/member targets so model-generated member syntax can still discover the defining class when appropriate.
+
+Example:
+
+```text
+TyperOption.value_from_envvar
+→ class TyperOption
+```
+
+The goal is discovery, not pretending a class-level hit is method-level evidence.
+
+## Historical search ranking
+
+Historical repository search was hardened so source-file preference is only applied **after** a real query match.
+
+```text
+query match required
+→ definition / source / test / docs weighting
+→ ranked snippets
+```
+
+Definition lines receive additional weight.
+
+## GitHub and MCP runtime hardening
+
+GitHub tree/file requests now consistently use authenticated headers when a token is configured, restoring normal authenticated rate limits during investigation.
+
+MCP stdio diagnostics were also corrected so debug/rate-limit messages go to `stderr`; `stdout` remains reserved for JSON-RPC traffic.
+
+## Model routing used during M8
+
+```text
+triage_issue      → Groq Qwen 3.8 27B
+audit_fix_plan    → Groq GPT-OSS-120B
+other heavy nodes → Cerebras GPT-OSS-120B
+```
+
+Groq structured output for the fix-plan audit uses strict JSON Schema mode.
+
+## Typer validation
+
+The M8 validation runs exposed both successful behavior and an important limit.
+
+The agent eventually read `typer/core.py` and established the concrete defect:
+
+```python
+def value_from_envvar(...):
+    rv = self.resolve_envvar_value(ctx)
+
+    if rv is None:
+        return None
+
+    # missing:
+    return rv
+```
+
+Once that file was inspected, the root-cause hypothesis became high confidence and the selected strategy converged to the narrow one-line fix.
+
+The audit investigation also continued correctly after root-cause `enough_evidence=True`, proving that audit-specific evidence gathering was no longer prematurely terminated.
+
+## M8 stopping point
+
+Further tuning began to show diminishing returns.
+
+The remaining failure mode was not primarily planner routing: the fix-plan auditor repeatedly demanded runtime/test proof even after inspected source established a complete call chain and concrete defect.
+
+Continuing to add Typer-specific planner rules would risk over-engineering and benchmark overfitting.
+
+M8 therefore closes with this boundary:
+
+> Planner behavior should reliably reach a sufficiently grounded answer through different reasonable paths; it does not need to reproduce one exact benchmark path.
+
+The repeated demand for redundant runtime confirmation is carried into M9 as an evidence-calibration problem.
 
 ---
 
@@ -1211,7 +1307,7 @@ This milestone should remain benchmark-general rather than encoding Typer/Dockha
 
 ## Status
 
-Planned.
+**Next milestone — not yet implemented.**
 
 ## Goal
 
@@ -1231,6 +1327,12 @@ The objective is not maximal confidence.
 The objective is well-calibrated confidence that preserves V1's strongest behavior:
 
 > when evidence is insufficient, stay inconclusive instead of inventing certainty.
+
+The first concrete calibration target comes directly from M8:
+
+> If inspected source establishes a complete causal chain from symptom → execution path → concrete defect, and no contradictory evidence exists, runtime/test evidence should be optional corroboration rather than a mandatory prerequisite for fix-plan approval.
+
+M9 should reduce redundant evidence demands without weakening the ability to remain inconclusive when a missing observation could materially change the proposed fix.
 
 ---
 
@@ -1330,19 +1432,19 @@ V2 M2 — Fix Strategy Evaluation
 V2 M3 — Hardened Fix Planner
 V2 M4 — Patch Generation
 V2 M5 — Controlled Test Execution
+V2 M6 — Patch Evaluation + Regression Analysis
+V2 M7 — Human Review of Patch/Test Evidence
+V2 M8 — Planner + Investigation Budget Improvements
 ```
 
 Next:
 
 ```text
-V2 M6 — Patch Evaluation + Regression Analysis
+V2 M9 — Evidence Sufficiency Calibration
 ```
 
 Later:
 
 ```text
-V2 M7 — Human Review of Patch/Test Evidence
-V2 M8 — Planner + Investigation Budget Improvements
-V2 M9 — Evidence Sufficiency Calibration
 V2 M10 — Optional Branch / PR Workflow
 ```

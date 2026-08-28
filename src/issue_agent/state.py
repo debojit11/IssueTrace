@@ -35,10 +35,13 @@ class IssueAgentState(TypedDict):
     tool_result: str
 
     investigation_history: Annotated[list[str], add,]
+    evidence_history: Annotated[list[str], add,]
     failed_read_targets: Annotated[list[str], add]
     investigation_round: int
     max_investigation_rounds: int
     last_search_candidate_files: list[str]
+    evidence_round: int
+    max_evidence_rounds: int
 
     # Root-cause analysis
     root_cause_hypothesis: str
@@ -47,6 +50,15 @@ class IssueAgentState(TypedDict):
     inferences: list[str]
     missing_evidence: list[str]
     confidence: str
+    hypothesis_contradicted: bool
+
+    # Previous root-cause snapshot
+    previous_root_cause_hypothesis: str
+    previous_supporting_evidence: list[str]
+    previous_contradicting_evidence: list[str]
+    previous_inferences: list[str]
+    previous_missing_evidence: list[str]
+    previous_confidence: str
 
     enough_evidence: bool
     evidence_assessment_reason: str
@@ -104,6 +116,7 @@ class IssueAgentState(TypedDict):
     # Fix-plan audit investigation control
     fix_plan_investigation_round: int
     max_fix_plan_investigations: int
+    audit_investigation_active: bool
 
     # Patch generation
     patch_target_file: str
@@ -142,8 +155,26 @@ class IssueAgentState(TypedDict):
     test_passed: bool
     test_timed_out: bool
     test_execution_status: str
+    test_total_count: int
+    test_pass_count: int
+    test_fail_count: int
+    test_error_count: int
 
-    # Human review
+    # Patch evaluation / regression analysis
+    test_evidence_summary: str
+    behavior_validated: list[str]
+    unvalidated_behavior: list[str]
+    regression_risks: list[str]
+    environment_or_infrastructure_issues: list[str]
+    additional_validation_needed: list[str]
+    patch_validation_confidence: str
+    ready_for_human_patch_review: bool
+
+    # Human patch review
+    patch_review_decision: str
+    patch_review_feedback: str
+
+    # Human fix-plan review
     review_decision: str
     review_feedback: str
 

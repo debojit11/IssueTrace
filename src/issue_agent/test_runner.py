@@ -2,6 +2,7 @@ import subprocess
 from pathlib import Path
 import os
 import sys
+import re
 
 
 def apply_patch_to_workspace(workspace_path: str, patch: str,) -> None:
@@ -140,6 +141,8 @@ def run_pytest_targets(workspace_path: str, test_targets: list[str], timeout_sec
             env=os.environ.copy(),
         )
 
+        counts = parse_pytest_counts(result.stdout)
+
         return {
             "command": command,
             "exit_code": result.returncode,
@@ -147,6 +150,10 @@ def run_pytest_targets(workspace_path: str, test_targets: list[str], timeout_sec
             "stderr": result.stderr,
             "passed": result.returncode == 0,
             "timed_out": False,
+            "total_count": counts["total"],
+            "pass_count": counts["passed"],
+            "fail_count": counts["failed"],
+            "error_count": counts["errors"],
         }
 
     except subprocess.TimeoutExpired as exc:
@@ -159,6 +166,8 @@ def run_pytest_targets(workspace_path: str, test_targets: list[str], timeout_sec
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace",)
 
+        counts = parse_pytest_counts(stdout)
+
         return {
             "command": command,
             "exit_code": -1,
@@ -166,4 +175,45 @@ def run_pytest_targets(workspace_path: str, test_targets: list[str], timeout_sec
             "stderr": stderr,
             "passed": False,
             "timed_out": True,
+            "total_count": counts["total"],
+            "pass_count": counts["passed"],
+            "fail_count": counts["failed"],
+            "error_count": counts["errors"],
         }
+
+
+
+def parse_pytest_counts(stdout: str) -> dict[str, int]:
+    """
+    Extract pytest result counts from the final summary line.
+
+    Returns zero for counts that are not present.
+    """
+
+    counts = {
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "errors": 0,
+    }
+
+    if not stdout:
+        return counts
+
+    passed_match = re.search(r"(\d+)\s+passed", stdout)
+    failed_match = re.search(r"(\d+)\s+failed", stdout)
+    error_match = re.search(r"(\d+)\s+errors?", stdout)
+
+    if passed_match:
+        counts["passed"] = int(passed_match.group(1))
+
+    if failed_match:
+        counts["failed"] = int(failed_match.group(1))
+
+    if error_match:
+        counts["errors"] = int(error_match.group(1))
+
+    counts["total"] = (
+        counts["passed"] + counts["failed"] + counts["errors"])
+
+    return counts

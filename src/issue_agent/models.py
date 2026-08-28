@@ -114,6 +114,14 @@ class EvidenceAssessment(BaseModel):
         )
     )
 
+    hypothesis_contradicted: bool = Field(
+        description=(
+            "Whether directly inspected repository evidence materially "
+            "contradicts the current root-cause hypothesis or its proposed "
+            "failure mechanism."
+        )
+    )
+
     reason: str = Field(
         description=(
             "Short explanation for why the evidence is or is not sufficient."
@@ -479,5 +487,65 @@ class TestExecutionPlan(BaseModel):
         description=(
             "Confidence that the selected test targets adequately exercise "
             "the behavior changed by the patch."
+        )
+    )
+
+
+
+
+class PatchEvaluation(BaseModel):
+    test_evidence_summary: str = Field(
+        description=(
+            "Concise interpretation of the observed test execution evidence, "
+            "including whether tests passed, failed, timed out, or were skipped."
+        )
+    )
+
+    behavior_validated: list[str] = Field(
+        description=(
+            "Specific behaviors that are actually supported as validated by "
+            "the available test evidence."
+        )
+    )
+
+    unvalidated_behavior: list[str] = Field(
+        description=(
+            "Important behaviors related to the patch that remain unvalidated "
+            "by the executed tests."
+        )
+    )
+
+    regression_risks: list[str] = Field(
+        description=(
+            "Plausible regressions or compatibility risks that remain after "
+            "considering the patch, constraints, and test evidence."
+        )
+    )
+
+    environment_or_infrastructure_issues: list[str] = Field(
+        description=(
+            "Failures or limitations caused by the test environment, missing "
+            "dependencies, timeout, or infrastructure rather than the patch itself."
+        )
+    )
+
+    additional_validation_needed: list[str] = Field(
+        description=(
+            "Specific additional tests or evidence needed before the patch can "
+            "be considered well validated."
+        )
+    )
+
+    patch_validation_confidence: Literal["low", "medium", "high",] = Field(
+        description=(
+            "Confidence in the patch after considering both the approved fix plan "
+            "and the available runtime test evidence."
+        )
+    )
+
+    ready_for_human_patch_review: bool = Field(
+        description=(
+            "Whether the available patch and test evidence are strong enough to "
+            "advance to human review. This must not mean automatic approval."
         )
     )

@@ -5,6 +5,8 @@ import io
 import zipfile
 import tempfile
 from pathlib import Path
+from datetime import datetime, timezone
+import sys
 
 
 _historical_snapshot_cache: dict[tuple[str, str], dict[str, str],] = {}
@@ -14,6 +16,27 @@ load_dotenv()
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+
+
+def print_github_rate_limit(response: httpx.Response,) -> None:
+    limit = response.headers.get("x-ratelimit-limit")
+    remaining = response.headers.get("x-ratelimit-remaining")
+    reset = response.headers.get("x-ratelimit-reset")
+
+    reset_display = reset
+
+    if reset and reset.isdigit():
+        reset_time = datetime.fromtimestamp(int(reset), tz=timezone.utc,)
+        reset_display = reset_time.isoformat()
+
+    print(
+        "[GitHub rate limit] "
+        f"limit={limit}, "
+        f"remaining={remaining}, "
+        f"reset={reset_display}",
+        file=sys.stderr,
+    )
+
 
 
 def get_repository_archive(repo_url: str, ref: str,) -> bytes:
@@ -244,15 +267,19 @@ def get_issue(repo_url: str, issue_number: int,) -> dict:
     }
 
 
-def get_repository_tree(repo_url: str, ref: str | None = None,) -> dict:
+def get_repository_tree(
+    repo_url: str,
+    ref: str | None = None,
+) -> dict:
     owner, repo = parse_repo_url(repo_url)
 
     repo_response = httpx.get(
         f"{GITHUB_API_BASE}/repos/{owner}/{repo}",
-        headers={"Accept": "application/vnd.github+json",},
+        headers=get_github_headers(),
         timeout=20.0,
     )
 
+    print_github_rate_limit(repo_response)
     repo_response.raise_for_status()
 
     repo_data = repo_response.json()
@@ -267,16 +294,16 @@ def get_repository_tree(repo_url: str, ref: str | None = None,) -> dict:
             f"{target_ref}"
         ),
         params={"recursive": "1",},
-        headers={"Accept": "application/vnd.github+json",},
+        headers=get_github_headers(),
         timeout=30.0,
     )
 
+    print_github_rate_limit(tree_response)
     tree_response.raise_for_status()
 
     tree_data = tree_response.json()
 
-    files = [
-        item["path"] for item in tree_data["tree"] if item["type"] == "blob"]
+    files = [item["path"] for item in tree_data["tree"] if item["type"] == "blob"]
 
     return {
         "name": repo_data["name"],
@@ -298,13 +325,12 @@ def get_file_content(repo_url: str, path: str, ref: str | None = None,) -> str:
     if ref:
         params["ref"] = ref
 
-    response = httpx.get(
-        url,
-        headers={"Accept": "application/vnd.github.raw+json",},
-        timeout=20.0,
-        params=params,
-    )
+    headers = get_github_headers()
+    headers["Accept"] = "application/vnd.github.raw+json"
 
+    response = httpx.get(url, headers=headers, timeout=20.0, params=params,)
+
+    print_github_rate_limit(response)
     response.raise_for_status()
 
     return response.text
