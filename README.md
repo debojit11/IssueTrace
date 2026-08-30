@@ -2,8 +2,8 @@
 
 IssueTrace is a LangGraph-based agent for investigating open-source GitHub issues, grounding conclusions in repository evidence, producing a constrained fix plan, generating a patch proposal, and validating it in an isolated historical workspace.
 
-> **Status:** V1 complete, MCP integration complete, V2 Milestones 1–8 complete.  
-> **Next:** V2 M9 — Evidence Sufficiency Calibration.
+> **Status:** V1 complete and frozen, MCP integration complete, V2 Milestones 1–9 complete.
+> **Focus:** Documentation, benchmark reporting, demo, and resume/interview packaging; M10 remains optional and paused.
 
 ## What it does
 
@@ -165,7 +165,8 @@ A repository search result is only a candidate. It becomes implementation eviden
                                                         ▼
                                          ┌──────────────────────────────┐
                                          │ Isolated Exact-Ref Workspace │
-                                         │ apply patch + run pytest     │
+                                         │ apply patch + controlled    │
+                                         │ pytest / Vitest execution   │
                                          └──────────────┬───────────────┘
                                                         │
                                                         ▼
@@ -191,7 +192,7 @@ Historical repository search downloads the exact ref once, caches the snapshot, 
 - [x] M6 — Patch Evaluation + Regression Analysis
 - [x] M7 — Human Review of Patch/Test Evidence
 - [x] M8 — Planner + Investigation Budget Improvements
-- [ ] M9 — Evidence Sufficiency Calibration
+- [x] M9 — Evidence Sufficiency Calibration + Workflow Stabilization
 - [ ] M10 — Optional Branch / PR Workflow
 
 ### M8 outcome
@@ -207,7 +208,22 @@ M8 focused on general planner and budget behavior rather than benchmark-specific
 - historical search ranking was hardened to require real query matches,
 - GitHub API authentication/rate-limit handling and MCP stdio diagnostics were hardened.
 
-The remaining repeated requests for runtime proof after a complete inspected call chain are treated as an **evidence calibration problem**, not another planner-special-casing problem. That is the focus of M9.
+### M9 outcome
+
+M9 completed the end-to-end patch/test/review path and then focused on stabilizing evidence boundaries exposed by real benchmark runs:
+
+- audit requests are tracked individually and resolved only after a successful read semantically answers the request,
+- focused audit rereads are allowed once when the current request explicitly requires new evidence from an inspected file,
+- unresolved required evidence stops at `fix_plan_blocked` when the audit-investigation budget is exhausted,
+- invalid patches terminate at `patch_validation_failed` and cannot reach test planning,
+- duplicate exact source snippets are resolved by bounded occurrence selection followed by deterministic slice replacement,
+- controlled execution supports Python/pytest and JavaScript/Vitest projects, including pnpm, Bun, Corepack, and Windows executable resolution,
+- missing dependencies are distinguished from behavioral test failures and are never installed automatically,
+- test-planning evidence is relevance-ranked and bounded, and selected targets must have supplied source evidence,
+- all graph model calls currently use Cerebras Gemma 4 31B through the shared `model`, with deterministic temperature configuration,
+- the experimental `root_cause_evidence_files` field was removed after it added state/prompt complexity without reliably improving file selection.
+
+The main M9 lesson is that deterministic workflow defects should be fixed in code, while an isolated poor model judgment should not automatically create another state field, node, or loop.
 
 ## Historical evaluation
 
@@ -215,9 +231,9 @@ V1/V2 development used real issues at historical pre-fix refs, including:
 
 | Issue | Result |
 |---|---|
-| `fastapi/typer` #1787 | Exact root cause and exact one-line fix (`return rv`) |
-| `Finsys/dockhand` #1162 | Exact failure mechanism; production strategy required broader preservation constraints |
-| `vercel-labs/skills` #1808 | Exact failure mechanism; production strategy required broader compatibility constraints |
+| `fastapi/typer` #1787 | Fresh M9 stabilization run found the exact missing `return rv`, generated a valid patch, ran focused tests, and reached `patch_approved` |
+| `Finsys/dockhand` #1162 | Found the additive-overlay mechanism, but the fresh run overclaimed missing Hawser evidence; the speculative plan was rejected by the human checkpoint |
+| `vercel-labs/skills` #1808 | Earlier M9 run completed the full workflow; a later stabilization run found the root cause but proposed a compatibility-risky strategy and was rejected |
 
 The benchmark is used to expose general architectural weaknesses, not to encode issue-specific rules.
 
@@ -256,11 +272,32 @@ GROQ_API_KEY=...
 
 Never commit `.env` or API tokens.
 
-Run:
+Run one of the historical benchmark cases with a fresh checkpoint thread:
 
 ```bash
-uv run python main.py
+uv run python main.py --case typer --thread-id typer-example-01
+uv run python main.py --case dockhand --thread-id dockhand-example-01
+uv run python main.py --case skills --thread-id skills-example-01
 ```
+
+If a run is interrupted by an external/model/API failure, resume the same checkpoint without replaying completed nodes:
+
+```bash
+uv run python main.py --case skills --thread-id skills-example-01 --resume
+```
+
+Run the deterministic regression suite:
+
+```bash
+uv run pytest -q
+```
+
+## Current limitations
+
+- LLM reasoning remains stochastic even at temperature `0`; identical issue/ref inputs can produce different hypotheses or strategies.
+- A semantic auditor can still incorrectly declare an evidence request resolved. Human review remains a real safety boundary, not a ceremonial step.
+- Missing project dependencies can prevent behavioral validation; IssueTrace records the infrastructure limitation instead of installing them.
+- M10 does not yet create branches, commits, pushes, or pull requests.
 
 ## Engineering notes
 

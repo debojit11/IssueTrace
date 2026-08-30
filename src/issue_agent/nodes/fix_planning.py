@@ -1,5 +1,5 @@
 from issue_agent.state import IssueAgentState
-from issue_agent.llm import model, groq_gpt_oss_model
+from issue_agent.llm import model
 from issue_agent.models import (FixStrategyEvaluation, FixPlan, FixPlanAudit,)
 
 
@@ -10,7 +10,7 @@ fix_planner_model = model.with_structured_output(
     strict=True,
 )
 
-audit_model = groq_gpt_oss_model.with_structured_output(
+audit_model = model.with_structured_output(
     FixPlanAudit,
     method="json_schema",
     strict=True,
@@ -21,15 +21,15 @@ audit_model = groq_gpt_oss_model.with_structured_output(
 def evaluate_fix_strategies(state: IssueAgentState):
     print("\n[evaluate_fix_strategies]")
 
-    structured_model = model.with_structured_output(FixStrategyEvaluation)
+    strategy_model = model.bind(max_completion_tokens=3072,).with_structured_output(FixStrategyEvaluation)
 
     prompt = f"""
 You are evaluating possible fix strategies for a software regression.
 
-Do not write the final implementation plan yet.
+Do NOT write the final implementation plan yet.
 
-Choose among distinct strategies using the inspected evidence and
-constraint analysis.
+Produce the smallest useful strategy comparison grounded only in the
+inspected evidence and constraint analysis.
 
 Root cause:
 {state["root_cause_hypothesis"]}
@@ -60,33 +60,59 @@ Additional evidence needed:
 
 Rules:
 
-1. Consider multiple genuinely different fix strategies.
-2. Reject strategies that violate confirmed invariants or preservation requirements.
-3. Penalize strategies that rely heavily on unresolved assumptions.
-4. Prefer the narrowest strategy that resolves the root cause while preserving compatibility.
-5. Do not treat inferred constraints as confirmed facts.
-6. If evidence is insufficient to safely choose one strategy, say so and keep confidence low.
-7. Do not invent implementation details not supported by inspected evidence.
+1. Return 2 to 4 genuinely distinct candidate strategies.
+2. candidate_strategies must never be empty.
+3. selected_strategy must never be empty.
+4. selection_reason must never be empty.
+5. Reject strategies that violate confirmed invariants or preservation
+   requirements.
+6. Penalize strategies that depend heavily on unresolved assumptions.
+7. Prefer the narrowest strategy that resolves the root cause while
+   preserving compatibility.
+8. Do not treat inferred constraints as confirmed facts.
+9. Do not invent implementation details not supported by inspected evidence.
+10. Keep every item concise and avoid repeating the same strategy in
+    different wording.
+11. unresolved_strategy_risks should contain only MATERIAL remaining risks.
+12. If evidence is insufficient to safely implement any candidate, still
+    compare the plausible strategies, select the least speculative strategy,
+    explicitly explain the evidence limitation, and set confidence to low.
 """
 
-    evaluation = structured_model.invoke(prompt)
+    evaluation = strategy_model.invoke(prompt)
 
-    print(f"Candidate strategies: {evaluation.candidate_strategies}")
-    print(f"Rejected strategies: {evaluation.rejected_strategies}")
-    print(f"Selected strategy: {evaluation.selected_strategy}")
-    print(f"Selection reason: {evaluation.selection_reason}")
-    print(f"Unresolved strategy risks: {evaluation.unresolved_strategy_risks}")
-    print(f"Strategy confidence: {evaluation.confidence}")
+    print(
+        f"Candidate strategies: "
+        f"{evaluation.candidate_strategies}"
+    )
+    print(
+        f"Rejected strategies: "
+        f"{evaluation.rejected_strategies}"
+    )
+    print(
+        f"Selected strategy: "
+        f"{evaluation.selected_strategy}"
+    )
+    print(
+        f"Selection reason: "
+        f"{evaluation.selection_reason}"
+    )
+    print(
+        f"Unresolved strategy risks: "
+        f"{evaluation.unresolved_strategy_risks}"
+    )
+    print(
+        f"Strategy confidence: "
+        f"{evaluation.confidence}"
+    )
 
     return {
-        "candidate_fix_strategies": evaluation.candidate_strategies,
-        "rejected_fix_strategies": evaluation.rejected_strategies,
-        "selected_fix_strategy": evaluation.selected_strategy,
-        "fix_strategy_selection_reason": evaluation.selection_reason,
-        "unresolved_fix_strategy_risks": (
-            evaluation.unresolved_strategy_risks
-        ),
-        "fix_strategy_confidence": evaluation.confidence,
+        "candidate_fix_strategies": (evaluation.candidate_strategies),
+        "rejected_fix_strategies": (evaluation.rejected_strategies),
+        "selected_fix_strategy": (evaluation.selected_strategy),
+        "fix_strategy_selection_reason": (evaluation.selection_reason),
+        "unresolved_fix_strategy_risks": (evaluation.unresolved_strategy_risks),
+        "fix_strategy_confidence": (evaluation.confidence),
         "status": "fix_strategy_evaluated",
     }
 
@@ -98,19 +124,20 @@ def generate_fix_plan(state: IssueAgentState):
     print("\n[generate_fix_plan]")
 
     revision_feedback = ""
+
     if state["fix_plan_revision_round"] > 0:
         revision_feedback = f"""
-    Previous audit feedback:
-    - Unsupported files: {state["unsupported_modification_files"]}
-    - Unsupported details: {state["unsupported_implementation_details"]}
-    - Scope issues: {state["scope_expansion_issues"]}
-    - Constraint violations: {state["violated_constraints"]}
-    - Missing risks/questions: {state["missing_risks_or_questions"]}
-    - Confidence mismatch: {state["fix_plan_confidence_mismatch"]}
-    - Revision instructions: {state["fix_plan_revision_instructions"]}
+Previous audit feedback:
+- Unsupported files: {state["unsupported_modification_files"]}
+- Unsupported details: {state["unsupported_implementation_details"]}
+- Scope issues: {state["scope_expansion_issues"]}
+- Constraint violations: {state["violated_constraints"]}
+- Missing risks/questions: {state["missing_risks_or_questions"]}
+- Confidence mismatch: {state["fix_plan_confidence_mismatch"]}
+- Revision instructions: {state["fix_plan_revision_instructions"]}
 
-    Revise the plan to address this feedback.
-    """
+Revise the plan to address this feedback.
+"""
 
     prompt = f"""
 You are a senior software engineer preparing an evidence-grounded fix plan.
@@ -173,17 +200,51 @@ Strategy confidence:
 
 Rules:
 
-- Do not treat the root-cause hypothesis as proven when evidence is insufficient.
-- Preserve confirmed invariants, compatibility requirements, and preservation requirements.
+- Do not treat the root-cause hypothesis as proven when evidence is
+  insufficient.
+
+- Preserve confirmed invariants, compatibility requirements, and
+  preservation requirements.
+
 - Treat inferred constraints and risky assumptions as uncertain.
+
 - Base the plan on the selected strategy.
+
 - Do not reintroduce rejected strategies without new inspected evidence.
-- recommended_changes may contain only behavior justified by inspected evidence.
-- Put assumption-dependent implementation details in assumption_dependent_changes.
-- files_to_modify may contain only files supported by inspected evidence.
-- Use candidate_files_to_modify for plausible but unconfirmed locations.
+
+- recommended_changes may contain only behavior justified by inspected
+  evidence.
+
+- Put assumption-dependent implementation details in
+  assumption_dependent_changes.
+
+- files_to_modify must contain only files that inspected evidence shows
+  actually require code changes for the selected fix strategy.
+
+- Do not place a file in files_to_modify merely because it was inspected,
+  is related to the issue, appears in the call path, defines the public API,
+  or contains configuration/data related to the affected behavior.
+
+- If a file is relevant but inspected evidence does not establish that code
+  in that file must change, place it in candidate_files_to_modify instead.
+
+- Use candidate_files_to_modify for plausible but unconfirmed modification
+  locations.
+
 - Do not invent repository files or implementation details.
+
+- Every file in files_to_modify must have at least one recommended_change
+  that clearly describes the required modification in that file.
+
+- Do not assign a recommended_change for one file to a different file.
+
+- Test files do not need to be included in files_to_modify merely because
+  tests should be added or updated. Record test work in
+  tests_to_add_or_update unless inspected evidence establishes an exact test
+  file that must be modified.
+
 - Keep unresolved evidence gaps in open_questions.
+
 - Keep confidence conservative when important evidence is missing.
 
 Keep the structured output concise:
@@ -195,16 +256,35 @@ Keep the structured output concise:
 
     plan = fix_planner_model.invoke(prompt)
 
-    confirmed_files = [
-        path
-        for path in plan.files_to_modify
-        if path in state["repo_files"]
-    ]
+    repository_files = set(state["repo_files"])
 
+    confirmed_files = list(
+        dict.fromkeys(
+            path.strip()
+            for path in plan.files_to_modify
+            if (
+                path.strip()
+                and path.strip() in repository_files
+            )
+        )
+    )
+
+    candidate_files = list(
+        dict.fromkeys(
+            path.strip()
+            for path in plan.candidate_files_to_modify
+            if (
+                path.strip()
+                and path.strip() in repository_files
+            )
+        )
+    )
+
+    # Do not keep the same path as both confirmed and candidate.
     candidate_files = [
         path
-        for path in plan.candidate_files_to_modify
-        if path in state["repo_files"]
+        for path in candidate_files
+        if path not in confirmed_files
     ]
 
     # If evidence is still insufficient, production-code modification
@@ -218,9 +298,9 @@ Keep the structured output concise:
                 or "/test" in path.lower()
             ):
                 still_confirmed.append(path)
-            else:
-                if path not in candidate_files:
-                    candidate_files.append(path)
+
+            elif path not in candidate_files:
+                candidate_files.append(path)
 
         confirmed_files = still_confirmed
 
@@ -230,10 +310,24 @@ Keep the structured output concise:
     )
 
     print(
+        "Confirmed files to modify:",
+        confirmed_files,
+    )
+
+    print(
+        "Candidate files to modify:",
+        candidate_files,
+    )
+
+    print(
+        "Recommended changes:",
+        plan.recommended_changes,
+    )
+
+    print(
         "Implementation confidence:",
         plan.implementation_confidence,
     )
-
 
     return {
         "fix_summary": plan.summary,
@@ -323,28 +417,72 @@ Implementation confidence:
 
 Rules:
 
-1. A definite modification file must be supported by inspected evidence.
+1. A definite modification file must be supported by inspected repository evidence.
+
 2. Flag implementation details that prescribe behavior in uninspected code.
+
 3. Flag changes that broaden the fix beyond the selected strategy or issue.
+
 4. Flag any conflict with confirmed invariants, compatibility requirements,
    or preservation requirements.
-5. Preserve unresolved strategy risks and evidence gaps.
-6. Check whether implementation confidence matches the evidence.
-7. Approve only if the draft is grounded, narrowly scoped, and safe.
+
+5. Preserve unresolved strategy risks and evidence gaps that could materially
+   change the proposed fix.
+
+6. Distinguish MATERIAL missing evidence from CORROBORATIVE missing evidence.
+
+   Material missing evidence:
+   - could change the identified failure mechanism,
+   - could change which file or code path must be modified,
+   - could invalidate the selected strategy,
+   - could reveal a compatibility or preservation constraint that changes
+     the implementation.
+
+   Corroborative missing evidence:
+   - runtime traces that only confirm an already-inspected call chain,
+   - tests that only reproduce behavior already directly explained by
+     inspected implementation,
+   - changelog or historical confirmation when the current historical source
+     already establishes the defect,
+   - additional examples that do not affect the proposed implementation.
+
+7. Do NOT require additional investigation solely for corroborative evidence.
+
+8. Direct inspected source evidence may be sufficient without a runtime trace
+   when it establishes a complete causal chain:
+
+   observed symptom
+   → inspected execution path
+   → concrete implementation defect
+   → narrowly supported modification
+
+   and no contradictory evidence or material unresolved constraint exists.
+
+9. Tests are important for validating a patch, but the absence of an existing
+   test is not by itself evidence that an otherwise grounded fix plan is unsafe.
+
+10. Check whether implementation confidence matches the evidence.
+
+11. Approve when the draft is grounded, narrowly scoped, constraint-safe,
+    and no MATERIAL evidence gap could reasonably change the proposed fix.
+
+12. Set needs_more_investigation=True only when the missing evidence is
+    material to root cause, modification target, strategy, compatibility,
+    preservation, or implementation safety.
 """
 
     audit = audit_model.invoke(prompt)
 
-    print("Unsupported modification files:", audit.unsupported_modification_files,)
-    print("Unsupported implementation details:", audit.unsupported_implementation_details,)
-    print("Scope expansion issues:", audit.scope_expansion_issues,)
-    print("Violated constraints:", audit.violated_constraints,)
-    print("Missing risks/questions:", audit.missing_risks_or_questions,)
-    print("Confidence mismatch:", audit.confidence_mismatch,)
-    print("Approved:", audit.approved,)
-    print("Revision instructions:", audit.revision_instructions,)
-    print("Needs more investigation:", audit.needs_more_investigation,)
-    print("Investigation requests:", audit.investigation_requests,)
+    print("\nUnsupported modification files:", audit.unsupported_modification_files,)
+    print("\nUnsupported implementation details:", audit.unsupported_implementation_details,)
+    print("\nScope expansion issues:", audit.scope_expansion_issues,)
+    print("\nViolated constraints:", audit.violated_constraints,)
+    print("\nMissing risks/questions:", audit.missing_risks_or_questions,)
+    print("\nConfidence mismatch:", audit.confidence_mismatch,)
+    print("\nApproved:", audit.approved,)
+    print("\nRevision instructions:", audit.revision_instructions,)
+    print("\nNeeds more investigation:", audit.needs_more_investigation,)
+    print("\nInvestigation requests:", audit.investigation_requests,)
 
     return {
         "unsupported_modification_files": (audit.unsupported_modification_files),
@@ -358,6 +496,54 @@ Rules:
         "fix_plan_needs_more_investigation": (audit.needs_more_investigation),
         "fix_plan_investigation_requests": (audit.investigation_requests),
         "status": "fix_plan_audited",
+    }
+
+
+
+
+def finish_fix_plan_blocked(state: IssueAgentState,):
+    print("\n[finish_fix_plan_blocked]")
+
+    resolved_requests = {request.strip()
+        for request in state.get("resolved_audit_requests", [],)
+        if request.strip()
+    }
+
+    unresolved_requests = [request.strip()
+        for request in state.get("fix_plan_investigation_requests", [],)
+        if request.strip()
+        and request.strip() not in resolved_requests
+    ]
+
+    if unresolved_requests:
+        block_reason = (
+            "A safe fix plan cannot be completed from the currently "
+            "available repository evidence. Required evidence remains "
+            "unresolved after the allowed fix-plan investigations:\n- "
+            + "\n- ".join(unresolved_requests)
+        )
+    else:
+        block_reason = (
+            "A safe fix plan cannot be completed because the fix-plan "
+            "audit still requires additional repository evidence after "
+            "the allowed investigation budget was exhausted."
+        )
+
+    print("Fix planning blocked by unresolved evidence.")
+
+    if unresolved_requests:
+        print("Unresolved evidence requests:")
+
+        for request in unresolved_requests:
+            print("-", request)
+
+    return {
+        "fix_plan_blocked": True,
+        "fix_plan_block_reason": block_reason,
+        "audit_investigation_active": False,
+        "active_audit_request": "",
+        "fix_plan_approved": False,
+        "status": "fix_plan_blocked",
     }
 
 
@@ -387,16 +573,33 @@ def prepare_audit_investigation(state: IssueAgentState):
 
     next_round = state["fix_plan_investigation_round"] + 1
 
+    resolved_requests = {request.strip() for request in state.get("resolved_audit_requests", []) if request.strip()}
+
+    unresolved_requests = [request.strip() for request in state["fix_plan_investigation_requests"]
+        if request.strip()
+        and request.strip() not in resolved_requests
+    ]
+
+    active_request = (unresolved_requests[0] if unresolved_requests else "")
+
     print(
         f"Preparing audit investigation "
         f"{next_round}/{state['max_fix_plan_investigations']}"
     )
 
+    if active_request:
+        print("Active audit request:", active_request)
+
     return {
         "fix_plan_investigation_round": next_round,
         "max_investigation_rounds": max(state["max_investigation_rounds"], state["investigation_round"] + 2,),
         "max_evidence_rounds": max(state["max_evidence_rounds"], state["evidence_round"] + 2,),
-        "review_feedback": ("Fix-plan audit requested additional evidence:\n" + "\n".join(state["fix_plan_investigation_requests"])),
+        "review_feedback": (
+            "Fix-plan audit requested additional evidence.\n"
+            "Current active request:\n"
+            f"{active_request}"
+        ),
+        "active_audit_request": active_request,
         "audit_investigation_active": True,
         "status": "fix_plan_investigation_requested",
     }

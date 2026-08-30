@@ -1,13 +1,13 @@
 from issue_agent.state import IssueAgentState
-from issue_agent.llm import model, groq_qwen_model
-from issue_agent.models import (IssueTriage, InvestigationDecision, RootCauseHypothesis, EvidenceAssessment,)
+from issue_agent.llm import model
+from issue_agent.models import (IssueTriage, InvestigationDecision, RootCauseHypothesis, EvidenceAssessment,AuditRequestAssessment)
 from issue_agent.mcp_runtime import mcp_client
 import re
 
 
 
 
-triage_model = groq_qwen_model.with_structured_output(
+triage_model = model.with_structured_output(
     IssueTriage,
     method="json_schema",
     strict=True,
@@ -21,7 +21,7 @@ planner_model = model.with_structured_output(
 )
 
 
-root_cause_model = model.with_structured_output(
+root_cause_model = model.bind(max_completion_tokens=3072,).with_structured_output(
     RootCauseHypothesis,
     method="json_schema",
     strict=True,
@@ -30,6 +30,13 @@ root_cause_model = model.with_structured_output(
 
 evidence_model = model.with_structured_output(
     EvidenceAssessment,
+    method="json_schema",
+    strict=True,
+)
+
+
+audit_request_model = model.with_structured_output(
+    AuditRequestAssessment,
     method="json_schema",
     strict=True,
 )
@@ -103,6 +110,25 @@ def extract_known_repo_paths(texts: list[str], repo_files: list[str],) -> list[s
 
 
 
+def extract_audit_symbols(requests: list[str]) -> list[str]:
+    symbols = []
+
+    patterns = [
+        r"`([A-Za-z_][A-Za-z0-9_.]*)`",
+        r"'([A-Za-z_][A-Za-z0-9_.]*)'",
+    ]
+
+    for request in requests:
+        for pattern in patterns:
+            for symbol in re.findall(pattern, request):
+                if symbol not in symbols:
+                    symbols.append(symbol)
+
+    return symbols
+
+
+
+
 
 def plan_investigation(state: IssueAgentState):
     print("\n[plan_investigation]")
@@ -123,7 +149,9 @@ def plan_investigation(state: IssueAgentState):
     history_text = "\n\n".join(history_parts)
 
     if not history_text:
-        history_text = "No repository evidence has been inspected yet."
+        history_text = (
+            "No repository evidence has been inspected yet."
+        )
 
     repo_file_sample = state["repo_files"][:200]
 
@@ -132,24 +160,33 @@ def plan_investigation(state: IssueAgentState):
         for comment in state["issue_comments"]
     )
 
+    active_audit_request = state.get(
+        "active_audit_request",
+        "",
+    ).strip()
+
     audit_investigation_context = ""
 
-    if state.get("audit_investigation_active", False):
+    if (
+        state.get("audit_investigation_active", False)
+        and active_audit_request
+    ):
         audit_investigation_context = f"""
 ACTIVE FIX-PLAN AUDIT INVESTIGATION
 
 The current objective is NOT to re-establish the root cause.
-The current objective is to gather the additional repository evidence
-requested by the fix-plan auditor.
+The current objective is to gather repository evidence for ONE specific
+fix-plan audit or reviewer request.
 
-Investigation requests:
-{state["fix_plan_investigation_requests"]}
+Current active request:
+{active_audit_request}
 
 Audit revision instructions:
 {state["fix_plan_revision_instructions"]}
 
-Prioritize these requests over ordinary root-cause missing evidence.
-Choose the action that most directly satisfies one of these requests.
+Focus ONLY on the current active request.
+Do not investigate unrelated questions until this one is resolved.
+Choose the action that most directly answers this request.
 """
 
     prompt = f"""
@@ -243,21 +280,26 @@ Rules:
 - Search is for discovery. Reading is for evidence.
 - Never claim code was inspected unless read_file succeeded.
 - Never invent a read_file path.
-- Never read a file already in Inspected files.
+- Never read a file already in Inspected files unless the current active
+  reviewer/audit request explicitly names that exact repository path and
+  asks for new evidence from it.
 - Never retry a path in Failed read targets.
 - If a relevant exact file path is already known and uninspected, read it.
+- If the active reviewer/audit request explicitly names an exact repository
+  file and asks for new implementation evidence, that file may be re-read
+  even if it was inspected earlier for a different question.
 - If a search produced relevant uninspected candidate files, read the best
   candidate before searching again.
 - Search only when the needed implementation or test file is still unknown.
 - Prefer exact symbol-definition searches over broad conceptual searches.
 - Actual human reviewer feedback is the highest-priority directive.
-- During an active fix-plan audit investigation, the active audit
-  investigation requests are the primary evidence-gathering objective.
-- If audit investigation requests are active, prioritize those evidence gaps.
+- During an active fix-plan audit/reviewer investigation, focus only on the
+  current active request.
+- Do not investigate other requests while an active request exists.
 - When the tool-action budget is running low, prefer evidence gathering over
   further discovery.
 - Do not spend the final available tool action on a broad search when a
-  relevant uninspected file is already known.
+  relevant repository file is already known.
 
 Choose the action that reduces uncertainty the most.
 """
@@ -284,15 +326,25 @@ Choose the action that reduces uncertainty the most.
     last_target = None
 
     if state["investigation_history"]:
-        last_observation = state["investigation_history"][-1]
+        last_observation = (
+            state["investigation_history"][-1]
+        )
 
         if last_observation.startswith("Action: "):
             for line in last_observation.splitlines():
                 if line.startswith("Action: "):
-                    last_action = (line.removeprefix("Action: ").strip())
+                    last_action = (
+                        line.removeprefix(
+                            "Action: "
+                        ).strip()
+                    )
 
                 elif line.startswith("Target: "):
-                    last_target = (line.removeprefix("Target: ").strip())
+                    last_target = (
+                        line.removeprefix(
+                            "Target: "
+                        ).strip()
+                    )
 
     # Track every repository search already performed.
     previous_search_targets = set()
@@ -307,12 +359,16 @@ Choose the action that reduces uncertainty the most.
         for line in observation.splitlines():
             if line.startswith("Action: "):
                 action = (
-                    line.removeprefix("Action: ").strip()
+                    line.removeprefix(
+                        "Action: "
+                    ).strip()
                 )
 
             elif line.startswith("Target: "):
                 target = (
-                    line.removeprefix("Target: ").strip()
+                    line.removeprefix(
+                        "Target: "
+                    ).strip()
                 )
 
         if action == "search_repository" and target:
@@ -331,13 +387,62 @@ Choose the action that reduces uncertainty the most.
         and path.strip() not in failed_read_targets
     ]
 
+    # Extract explicitly named symbols only from the current active
+    # request, not from every request at once.
+    audit_symbols = []
+
+    if (
+        state.get("audit_investigation_active", False)
+        and active_audit_request
+    ):
+        audit_symbols = extract_audit_symbols(
+            [active_audit_request]
+        )
+
+    # If an audit-specific symbol search points back to an
+    # already-inspected file, allow one targeted reread.
+    audit_reread_target = None
+
+    last_search_was_for_audit_symbol = (
+        last_action == "search_repository"
+        and last_target is not None
+        and any(
+            last_target.lower() == symbol.lower()
+            for symbol in audit_symbols
+        )
+    )
+
+    if last_search_was_for_audit_symbol:
+        for path in state.get(
+            "last_search_candidate_files",
+            [],
+        ):
+            normalized_path = path.strip()
+
+            if (
+                normalized_path in repository_files
+                and normalized_path in inspected_files
+                and state["inspected_files"].count(normalized_path) == 1
+                and normalized_path
+                not in failed_read_targets
+            ):
+                audit_reread_target = normalized_path
+                break
+
+    audit_request_paths = []
+
+    if (
+        state.get("audit_investigation_active", False)
+        and active_audit_request
+    ):
+        audit_request_paths = [
+            active_audit_request
+        ]
+
     known_evidence_paths = extract_known_repo_paths(
         [
             *state["missing_evidence"],
-            *state.get(
-                "fix_plan_investigation_requests",
-                [],
-            ),
+            *audit_request_paths,
             state.get(
                 "review_feedback",
                 "",
@@ -345,6 +450,38 @@ Choose the action that reduces uncertainty the most.
         ],
         state["repo_files"],
     )
+
+    # A focused human/audit request may explicitly name a file
+    # that was previously inspected for a different purpose.
+    #
+    # In that case, allow a targeted reread of that exact file.
+    explicit_request_reread_target = None
+
+    if (
+        state.get("audit_investigation_active", False)
+        and active_audit_request
+    ):
+        active_request_paths = (
+            extract_known_repo_paths(
+                [active_audit_request],
+                state["repo_files"],
+            )
+        )
+
+        for path in active_request_paths:
+            normalized_path = path.strip()
+
+            if (
+                normalized_path in repository_files
+                and normalized_path in inspected_files
+                and state["inspected_files"].count(normalized_path) == 1
+                and normalized_path
+                not in failed_read_targets
+            ):
+                explicit_request_reread_target = (
+                    normalized_path
+                )
+                break
 
     usable_known_paths = [
         path
@@ -354,32 +491,113 @@ Choose the action that reduces uncertainty the most.
         and path.strip() not in failed_read_targets
     ]
 
-    # If an exact uninspected repository path is already named
-    # by the current evidence gaps or audit/reviewer request,
-    # prefer reading it directly.
+    unresolved_audit_symbols = [
+        symbol
+        for symbol in audit_symbols
+        if symbol.lower()
+        not in previous_search_targets
+    ]
+
+    # Highest-priority focused behavior:
+    # if the active reviewer/audit request explicitly names an exact
+    # repository file, reread that file for the new question.
+    if explicit_request_reread_target is not None:
+        already_reread_immediately = (
+            last_action == "read_file"
+            and last_target
+            == explicit_request_reread_target
+        )
+
+        if not already_reread_immediately:
+            decision = InvestigationDecision(
+                action="read_file",
+                target=(
+                    explicit_request_reread_target
+                ),
+                reason=(
+                    "The current focused reviewer/audit "
+                    "request explicitly names "
+                    f"`{explicit_request_reread_target}` "
+                    "and asks for new evidence from its "
+                    "implementation. Re-read that file "
+                    "for the current request even though "
+                    "it was inspected earlier for a "
+                    "different question."
+                ),
+            )
+
+    # During focused audit/reviewer investigation, an explicitly
+    # named code symbol is a direct evidence request.
+    #
+    # Do not perform this symbol search if the request already
+    # explicitly named a file that can be reread.
     if (
-        decision.action != "read_file"
+        explicit_request_reread_target is None
+        and unresolved_audit_symbols
+        and not usable_known_paths
+        and last_action != "search_repository"
+    ):
+        audit_symbol = unresolved_audit_symbols[0]
+
+        decision = InvestigationDecision(
+            action="search_repository",
+            target=audit_symbol,
+            reason=(
+                "The current active fix-plan audit/reviewer "
+                "request explicitly requires evidence "
+                f"about `{audit_symbol}`. Locate that "
+                "symbol directly before investigating "
+                "secondary evidence."
+            ),
+        )
+
+    # If an exact uninspected repository path is already named by
+    # the current evidence gaps or active request, read it.
+    if (
+        explicit_request_reread_target is None
+        and decision.action != "read_file"
         and usable_known_paths
     ):
         decision = InvestigationDecision(
             action="read_file",
             target=usable_known_paths[0],
             reason=(
-                "A relevant exact repository path is already named in the "
-                "current evidence gaps or reviewer/audit request, so inspect "
-                "it directly instead of spending another discovery action."
+                "A relevant exact repository path is "
+                "already named in the current evidence "
+                "gaps or active reviewer/audit request, "
+                "so inspect it directly instead of "
+                "spending another discovery action."
+            ),
+        )
+
+    # An audit-specific symbol search may legitimately point to
+    # a file inspected earlier for a different purpose.
+    if (
+        explicit_request_reread_target is None
+        and audit_reread_target is not None
+    ):
+        decision = InvestigationDecision(
+            action="read_file",
+            target=audit_reread_target,
+            reason=(
+                "The current active fix-plan audit/reviewer "
+                "request targets a specific symbol, and "
+                "the repository search located that symbol "
+                "in a file inspected earlier for a "
+                "different purpose. Re-read that file to "
+                "gather the newly requested evidence."
             ),
         )
 
     # If the immediately previous action was a repository search,
-    # consume one of its ranked candidates before doing more discovery.
-    #
-    # The planner chooses the best candidate instead of blindly taking
-    # candidate #1.
+    # consume one of its ranked candidates before doing more
+    # discovery.
     if (
-        last_action == "search_repository"
+        explicit_request_reread_target is None
+        and last_action == "search_repository"
         and usable_search_candidates
         and not usable_known_paths
+        and audit_reread_target is None
     ):
         candidate_selection_prompt = f"""
 You are selecting the best file to inspect after a repository search.
@@ -393,8 +611,8 @@ Current missing evidence:
 Reviewer / investigation feedback:
 {state["review_feedback"]}
 
-Audit investigation requests:
-{state.get("fix_plan_investigation_requests", [])}
+Current active audit/reviewer request:
+{active_audit_request}
 
 Previous repository search target:
 {last_target}
@@ -415,18 +633,28 @@ Rules:
   that most likely DEFINES that exact symbol over files that merely import,
   call, reference, or parse it.
 - Prefer definition/implementation files over import-only references.
-- During an active audit investigation, prioritize the audit requests.
-- Choose the file that reduces the current evidence gap the most.
+- During an active audit/reviewer investigation, focus only on the current
+  active request.
+- Choose the file that most directly answers that request.
 """
 
         decision = planner_model.invoke(
             candidate_selection_prompt
         )
 
-    # Give the planner one chance to correct an attempted duplicate read.
+    # Give the planner one chance to correct an attempted duplicate
+    # read.
+    #
+    # Audit-specific and explicit-request rereads are exempt.
     if (
         decision.action == "read_file"
-        and decision.target.strip() in inspected_files
+        and decision.target.strip()
+        in inspected_files
+        and decision.target.strip()
+        not in {
+            audit_reread_target,
+            explicit_request_reread_target,
+        }
     ):
         duplicate_read_prompt = f"""
 You are correcting an investigation plan.
@@ -440,6 +668,9 @@ Current missing evidence:
 
 Current root-cause hypothesis:
 {state["root_cause_hypothesis"]}
+
+Current active audit/reviewer request:
+{active_audit_request}
 
 Known uninspected candidate files:
 {usable_search_candidates}
@@ -460,7 +691,9 @@ Rules:
   {state["inspected_files"]}
 - Prefer a known uninspected exact path when one is available.
 - Do not invent a file path.
-- Choose the action that most directly addresses the current missing evidence.
+- During active audit/reviewer investigation, focus only on:
+  {active_audit_request}
+- Choose the action that most directly addresses that request.
 """
 
         decision = planner_model.invoke(
@@ -470,7 +703,8 @@ Rules:
     # If a repository search just discovered usable files,
     # prevent another immediate search and force evidence gathering.
     if (
-        last_action == "search_repository"
+        explicit_request_reread_target is None
+        and last_action == "search_repository"
         and decision.action == "search_repository"
         and usable_search_candidates
     ):
@@ -486,8 +720,8 @@ Current root-cause hypothesis:
 Reviewer / investigation feedback:
 {state["review_feedback"]}
 
-Audit investigation requests:
-{state.get("fix_plan_investigation_requests", [])}
+Current active audit/reviewer request:
+{active_audit_request}
 
 The previous repository search produced these uninspected candidate files:
 
@@ -500,8 +734,9 @@ Rules:
 - Do not search again.
 - Do not invent a path.
 - Prefer definition/implementation files over import-only references.
-- Choose the file that most directly addresses the current missing evidence,
-  reviewer feedback, or audit request.
+- During active audit/reviewer investigation, focus only on the current
+  active request.
+- Choose the file that most directly answers that request.
 """
 
         decision = planner_model.invoke(
@@ -511,8 +746,10 @@ Rules:
     # Prevent an exact repository search from being repeated anywhere
     # in the investigation.
     if (
-        decision.action == "search_repository"
-        and decision.target.strip().lower() in previous_search_targets
+        explicit_request_reread_target is None
+        and decision.action == "search_repository"
+        and decision.target.strip().lower()
+        in previous_search_targets
     ):
         retry_prompt = f"""
 You are correcting an investigation plan.
@@ -526,6 +763,9 @@ Current missing evidence:
 
 Current root-cause hypothesis:
 {state["root_cause_hypothesis"]}
+
+Current active audit/reviewer request:
+{active_audit_request}
 
 Known uninspected candidate files:
 {usable_search_candidates}
@@ -546,9 +786,12 @@ Available actions:
 Rules:
 - Do not repeat the previous search query.
 - Prefer read_file when a strong known candidate exists.
-- Do not read an already inspected file.
+- Do not read an already inspected file unless the active request explicitly
+  requires rereading that exact file for new evidence.
 - Do not invent a file path.
-- Choose the action that most directly reduces the current evidence gap.
+- During active audit/reviewer investigation, focus only on:
+  {active_audit_request}
+- Choose the action that most directly reduces uncertainty about that request.
 """
 
         decision = planner_model.invoke(
@@ -559,16 +802,37 @@ Rules:
     #
     # Any LLM retry above can itself produce an invalid read decision.
     # Never allow a duplicate, failed, or invented read_file target
-    # to escape from the planner.
+    # to escape from the planner unless it is one of the explicitly
+    # allowed focused rereads.
     if decision.action == "read_file":
         normalized_target = (
             decision.target.strip()
         )
 
+        is_allowed_audit_reread = (
+            (
+                audit_reread_target is not None
+                and normalized_target
+                == audit_reread_target
+            )
+            or (
+                explicit_request_reread_target
+                is not None
+                and normalized_target
+                == explicit_request_reread_target
+            )
+        )
+
         invalid_read = (
-            normalized_target not in repository_files
-            or normalized_target in inspected_files
-            or normalized_target in failed_read_targets
+            normalized_target
+            not in repository_files
+            or (
+                normalized_target
+                in inspected_files
+                and not is_allowed_audit_reread
+            )
+            or normalized_target
+            in failed_read_targets
         )
 
         if invalid_read:
@@ -589,34 +853,48 @@ Rules:
                     action="read_file",
                     target=fallback_path,
                     reason=(
-                        "The planner proposed an invalid or already-inspected "
-                        "read target. Using a known uninspected repository "
+                        "The planner proposed an invalid "
+                        "or already-inspected read target. "
+                        "Using a known uninspected repository "
                         "candidate instead."
                     ),
                 )
 
             else:
                 fallback_query = (
-                    state["missing_evidence"][0]
-                    if state["missing_evidence"]
-                    else state["issue_title"]
+                    active_audit_request
+                    if (
+                        state.get(
+                            "audit_investigation_active",
+                            False,
+                        )
+                        and active_audit_request
+                    )
+                    else (
+                        state["missing_evidence"][0]
+                        if state["missing_evidence"]
+                        else state["issue_title"]
+                    )
                 )
 
                 decision = InvestigationDecision(
                     action="search_repository",
                     target=fallback_query,
                     reason=(
-                        "The proposed read target was invalid and no known "
-                        "uninspected repository path is available, so further "
-                        "discovery is required."
+                        "The proposed read target was "
+                        "invalid and no known uninspected "
+                        "repository path is available, so "
+                        "further discovery is required."
                     ),
                 )
 
     # A retry can also recreate an exact duplicate repository search.
     # Prefer an already-known readable path when possible.
     if (
-        decision.action == "search_repository"
-        and decision.target.strip().lower() in previous_search_targets
+        explicit_request_reread_target is None
+        and decision.action == "search_repository"
+        and decision.target.strip().lower()
+        in previous_search_targets
     ):
         fallback_path = None
 
@@ -635,9 +913,11 @@ Rules:
                 action="read_file",
                 target=fallback_path,
                 reason=(
-                    "The proposed repository search was already performed, "
-                    "and a known uninspected repository file is available "
-                    "for direct evidence gathering."
+                    "The proposed repository search was "
+                    "already performed, and a known "
+                    "uninspected repository file is "
+                    "available for direct evidence "
+                    "gathering."
                 ),
             )
 
@@ -852,19 +1132,46 @@ def analyze_root_cause(state: IssueAgentState):
     print("\n[analyze_root_cause]")
 
     previous_snapshot = {
-        "previous_root_cause_hypothesis": state.get("root_cause_hypothesis", "",),
-        "previous_supporting_evidence": state.get("supporting_evidence", [],),
-        "previous_contradicting_evidence": state.get("contradicting_evidence", [],),
-        "previous_inferences": state.get("inferences", [],),
-        "previous_missing_evidence": state.get("missing_evidence", [],),
-        "previous_confidence": state.get("confidence", "",),
+        "previous_root_cause_hypothesis": state.get(
+            "root_cause_hypothesis",
+            "",
+        ),
+        "previous_supporting_evidence": state.get(
+            "supporting_evidence",
+            [],
+        ),
+        "previous_contradicting_evidence": state.get(
+            "contradicting_evidence",
+            [],
+        ),
+        "previous_inferences": state.get(
+            "inferences",
+            [],
+        ),
+        "previous_missing_evidence": state.get(
+            "missing_evidence",
+            [],
+        ),
+        "previous_confidence": state.get(
+            "confidence",
+            "",
+        ),
     }
 
-    latest_observation = (state["investigation_history"][-1] if state["investigation_history"] else "")
+    latest_observation = (
+        state["investigation_history"][-1]
+        if state["investigation_history"]
+        else ""
+    )
 
-    latest_read_evidence = ("No new repository file evidence was inspected in this round.")
+    latest_read_evidence = (
+        "No new repository file was successfully read in this round."
+    )
 
-    if (latest_observation.startswith("Action: read_file") and state["evidence_history"]):
+    if (
+        latest_observation.startswith("Action: read_file")
+        and state["evidence_history"]
+    ):
         latest_read_evidence = state["evidence_history"][-1]
 
     previous_supporting = "\n".join(
@@ -902,35 +1209,59 @@ def analyze_root_cause(state: IssueAgentState):
     formatted_comments = "\n".join(
         f"- {comment['author']}: {comment['body']}"
         for comment in state["issue_comments"]
-    )
+    ) or "None."
 
     prompt = f"""
-You are a software root-cause analyst.
+Task: Update the current software root-cause assessment using inspected
+repository evidence only.
 
-Analyze only evidence that has actually been inspected.
+Return only the structured result required by the schema.
 
-The previous analysis state below is a compact record derived from
-repository evidence inspected in earlier rounds.
+OUTPUT LIMITS
+- Hypothesis: at most 2 concise sentences.
+- Supporting evidence: at most 5 items.
+- Contradicting evidence: at most 3 items.
+- Inferences: at most 3 items.
+- Missing evidence: at most 3 MATERIAL gaps.
+- Each list item must be concise.
+- Do not repeat the same fact across fields.
+- Do not provide commentary outside the structured result.
 
-The latest repository read, when present, is provided in FULL.
-Do not assume that omitted older source code is unavailable or was
-never inspected. Use the previous analysis state to preserve findings
-from earlier inspected files.
+EVIDENCE RULES
+- read_file content is evidence.
+- Repository search results are discovery, not evidence.
+- Preserve previously established evidence unless new inspected evidence
+  contradicts it.
+- Separate directly observed facts from inference.
+- Do not invent repository behavior, exceptions, stack traces, or code.
+- Do not mark an already inspected file as missing evidence.
+- Missing evidence must be material enough that it could change the
+  root-cause conclusion.
+- Optional corroboration is not missing evidence.
 
-Do not invent repository behavior, stack traces, exceptions,
-or implementation details that are not supported by the inspected
-issue or repository evidence.
+HYPOTHESIS STABILITY
+- Preserve the previous hypothesis only while it remains the best-supported
+  explanation of the inspected evidence.
+- When the latest inspected evidence directly establishes a concrete defect
+  that explains the reported symptom, replace an earlier inferred mechanism.
+- Better direct evidence does not need to literally contradict the previous
+  hypothesis before it can replace it.
+- A plausible alternative without direct support belongs in inferences or
+  missing evidence, not as a replacement hypothesis.
 
-GitHub issue:
+CONFIDENCE
+- low: mechanism is mostly inferred.
+- medium: evidence strongly suggests the mechanism but a material gap remains.
+- high: inspected evidence establishes the failure mechanism with little
+  meaningful uncertainty.
+
+ISSUE
 
 Title:
 {state["issue_title"]}
 
-Issue type:
+Type:
 {state["issue_type"]}
-
-Issue comments:
-{formatted_comments}
 
 Symptoms:
 {state["symptoms"]}
@@ -941,7 +1272,10 @@ Expected behavior:
 Actual behavior:
 {state["actual_behavior"]}
 
-Previous root-cause analysis:
+Issue comments:
+{formatted_comments}
+
+PREVIOUS ASSESSMENT
 
 Hypothesis:
 {state.get("root_cause_hypothesis", "")}
@@ -964,64 +1298,17 @@ Confidence:
 Files already inspected:
 {state["inspected_files"]}
 
-Latest repository evidence inspected in this round:
+LATEST REPOSITORY READ
 
 {latest_read_evidence}
 
-Update the root-cause analysis using the previous analysis state and
-the latest repository evidence.
-
-Requirements:
-
-- Supporting evidence must contain ONLY facts directly visible in
-  inspected issue or repository content.
-- Previously recorded supporting evidence may be retained when the
-  latest evidence does not contradict or invalidate it.
-- Do not discard established evidence merely because the full text of
-  an older inspected file is not repeated in this prompt.
-- The latest successful read_file evidence is provided in full and
-  must be examined as a complete file observation.
-- Repository search results are discovery, not evidence.
-- Do not treat general knowledge about libraries or frameworks as
-  repository evidence.
-- Put conclusions derived from evidence into the inferences field.
-- Do not say a function explicitly raises an exception unless
-  inspected repository evidence actually shows that behavior.
-- Separate observed evidence from inference.
-- Include contradicting evidence when present.
-- Explicitly list important missing evidence.
-- Do not list a repository file as missing evidence when that exact
-  file is already present in Files already inspected.
-- Do not list evidence as missing if the previous analysis state
-  already records that it was established from inspected repository
-  content.
-- Use LOW confidence when the mechanism is mostly inferred.
-- Use MEDIUM confidence when repository evidence strongly suggests
-  the cause but important validation is still missing.
-- Use HIGH confidence only when inspected evidence directly
-  establishes the failure mechanism with little meaningful
-  uncertainty.
-- Issue comments may contain valuable behavioral clues or maintainer
-  explanations, but they do not by themselves prove which code path
-  implements the behavior.
-- Preserve the previous root-cause hypothesis when newly inspected
-  evidence is compatible with it.
-- Do not replace an existing hypothesis merely because newly inspected
-  evidence suggests another possible explanation.
-- Change the root-cause hypothesis only when newly inspected repository
-  evidence directly supports the new mechanism or materially weakens
-  the previous mechanism.
-- If a new alternative is plausible but not directly established,
-  preserve the stronger existing hypothesis and record the alternative
-  as an inference, contradicting evidence, or missing evidence.
-- A newer hypothesis is not automatically better than an older one.
-  Prefer the hypothesis with stronger direct repository evidence.
+Update the assessment now.
 """
 
     analysis = root_cause_model.invoke(prompt)
 
-    # Directly observed evidence should not disappear just because a
-    # later model call fails to repeat an older established fact.
+    # Preserve established direct evidence even when a later model call
+    # does not repeat every older fact.
     supporting_evidence = list(
         dict.fromkeys(
             [
@@ -1046,14 +1333,14 @@ Requirements:
         )
     )
 
-    # A full successful read means that exact repository file is no
-    # longer missing evidence. Remove stale missing-evidence entries
-    # that refer only to files already inspected.
     inspected_files = {
         path.strip()
         for path in state["inspected_files"]
+        if path.strip()
     }
 
+    # Remove stale missing-evidence entries that refer only to files
+    # that have already been successfully inspected.
     missing_evidence = []
 
     for item in analysis.missing_evidence:
@@ -1073,14 +1360,20 @@ Requirements:
 
         missing_evidence.append(item)
 
-    print("Hypothesis:",
-        analysis.hypothesis,)
+    print(
+        "Hypothesis:",
+        analysis.hypothesis,
+    )
 
-    print("Confidence:",
-        analysis.confidence,)
+    print(
+        "Confidence:",
+        analysis.confidence,
+    )
 
-    print("Missing evidence:",
-        missing_evidence,)
+    print(
+        "Missing evidence:",
+        missing_evidence,
+    )
 
     return {
         **previous_snapshot,
@@ -1141,7 +1434,7 @@ Return FALSE when:
   been shown to participate in the failing execution or rendering path,
 - an important UI, controller, service, model, or data-flow component
   still needs inspection to verify the hypothesis,
-- material missing evidence could change the root-cause conclusion.
+- material missing evidence could change the root-cause conclusion,
 - directly inspected evidence materially contradicts the current
   hypothesis or its proposed failure mechanism.
 
@@ -1163,21 +1456,41 @@ missing or confidence is low.
 
     assessment = evidence_model.invoke(prompt)
 
-    print("Hypothesis contradicted:",
-        assessment.hypothesis_contradicted,)
+    print(
+        "Hypothesis contradicted:",
+        assessment.hypothesis_contradicted,
+    )
 
-    print("Enough evidence:",
-        assessment.enough_evidence,)
+    print(
+        "Enough evidence:",
+        assessment.enough_evidence,
+    )
 
-    print("Reason:",
-        assessment.reason,)
+    print(
+        "Reason:",
+        assessment.reason,
+    )
 
-    restore_previous_hypothesis = (assessment.hypothesis_contradicted and bool(state.get("previous_root_cause_hypothesis", "").strip()))
+    restore_previous_hypothesis = (
+        assessment.hypothesis_contradicted
+        and bool(
+            state.get(
+                "previous_root_cause_hypothesis",
+                "",
+            ).strip()
+        )
+    )
 
     updates = {
-        "enough_evidence": assessment.enough_evidence,
-        "hypothesis_contradicted": assessment.hypothesis_contradicted,
-        "evidence_assessment_reason": assessment.reason,
+        "enough_evidence": (
+            assessment.enough_evidence
+        ),
+        "hypothesis_contradicted": (
+            assessment.hypothesis_contradicted
+        ),
+        "evidence_assessment_reason": (
+            assessment.reason
+        ),
         "status": "evidence_assessed",
     }
 
@@ -1189,14 +1502,156 @@ missing or confidence is low.
 
         updates.update(
             {
-                "root_cause_hypothesis": state["previous_root_cause_hypothesis"],
-                "supporting_evidence": state["previous_supporting_evidence"],
-                "contradicting_evidence": state["previous_contradicting_evidence"],
-                "inferences": state["previous_inferences"],
-                "missing_evidence": state["previous_missing_evidence"],
-                "confidence": state["previous_confidence"],
+                "root_cause_hypothesis": (
+                    state[
+                        "previous_root_cause_hypothesis"
+                    ]
+                ),
+                "supporting_evidence": (
+                    state[
+                        "previous_supporting_evidence"
+                    ]
+                ),
+                "contradicting_evidence": (
+                    state[
+                        "previous_contradicting_evidence"
+                    ]
+                ),
+                "inferences": (
+                    state["previous_inferences"]
+                ),
+                "missing_evidence": (
+                    state[
+                        "previous_missing_evidence"
+                    ]
+                ),
+                "confidence": (
+                    state["previous_confidence"]
+                ),
             }
         )
+
+    active_audit_request = state.get(
+        "active_audit_request",
+        "",
+    ).strip()
+
+    should_assess_audit_request = (
+        state.get(
+            "audit_investigation_active",
+            False,
+        )
+        and bool(active_audit_request)
+        and state.get(
+            "investigation_action"
+        )
+        == "read_file"
+        and not state.get(
+            "tool_result",
+            "",
+        ).startswith(
+            "READ FAILED:"
+        )
+    )
+
+    if should_assess_audit_request:
+        latest_read_evidence = (
+            state["evidence_history"][-1]
+            if state["evidence_history"]
+            else state["tool_result"]
+        )
+
+        audit_prompt = f"""
+You are evaluating ONE fix-plan audit investigation request.
+
+Current audit request:
+{active_audit_request}
+
+The latest successful repository read produced this evidence:
+
+{latest_read_evidence}
+
+Current root-cause hypothesis:
+{state["root_cause_hypothesis"]}
+
+Supporting evidence already established:
+{state["supporting_evidence"]}
+
+Determine ONLY whether the current audit request has now been answered
+by directly inspected repository evidence.
+
+Mark request_resolved=TRUE only when the inspected evidence directly
+answers the material question in the audit request.
+
+Examples:
+
+- If the request asks how a specific function behaves, the evidence must
+  actually expose enough of that function's implementation to answer it.
+- If the request asks whether a value is populated or transformed, the
+  evidence must show the relevant assignment, construction, parsing, or
+  data flow.
+- If the request asks how a downstream consumer handles an input, evidence
+  from an upstream producer alone is not sufficient.
+
+A successful file read by itself does NOT mean the request is resolved.
+
+Related code, indirect evidence, or merely locating the requested symbol
+is not sufficient when the requested behavior remains unknown.
+
+Do not evaluate overall root-cause sufficiency here.
+Evaluate only the current audit request.
+"""
+
+        audit_assessment = (audit_request_model.invoke(audit_prompt))
+
+        print("Audit request resolved:",
+            audit_assessment.request_resolved,)
+
+        print("Audit request reason:",
+            audit_assessment.reason,)
+
+        if audit_assessment.request_resolved:
+            resolved_requests = list(
+                state.get("resolved_audit_requests", [],))
+
+            if (active_audit_request not in resolved_requests):
+                resolved_requests.append(active_audit_request)
+
+            resolved_audit_evidence = list(
+                state.get("resolved_audit_evidence", [],))
+
+            resolution_record = (
+                f"Request: {active_audit_request}\n"
+                f"Resolution: "
+                f"{audit_assessment.reason}"
+            )
+
+            if (resolution_record not in resolved_audit_evidence):
+                resolved_audit_evidence.append(resolution_record)
+
+            remaining_requests = [
+                request.strip()
+                for request in state.get("fix_plan_investigation_requests", [],)
+                if request.strip()
+                and request.strip()
+                not in resolved_requests
+            ]
+
+            next_active_request = (remaining_requests[0] if remaining_requests else "")
+
+            updates.update(
+                {
+                    "resolved_audit_requests": (resolved_requests),
+                    "resolved_audit_evidence": (resolved_audit_evidence),
+                    "active_audit_request": (next_active_request),
+                    "audit_investigation_active": (bool(next_active_request)),
+                }
+            )
+
+            if not next_active_request:
+                updates["status"] = (
+                    "audit_investigation_resolved"
+                )
 
     return updates
 
@@ -1210,10 +1665,59 @@ def reopen_investigation(state: IssueAgentState):
 
     additional_rounds = 2
 
+    active_audit_request = state.get(
+        "active_audit_request",
+        "",
+    ).strip()
+
+    review_feedback = state.get(
+        "review_feedback",
+        "",
+    ).strip()
+
+    # Preserve an already-active audit request.
+    # Otherwise, explicit human investigate_more feedback becomes
+    # the focused investigation request.
+    if active_audit_request:
+        focused_request = active_audit_request
+
+        print(
+            "Reopening unresolved audit request:",
+            focused_request,
+        )
+
+    elif review_feedback:
+        focused_request = review_feedback
+
+        print(
+            "Opening human-requested investigation:",
+            focused_request,
+        )
+
+    else:
+        focused_request = ""
+
+        print(
+            "No specific investigation request supplied; "
+            "reopening generic investigation."
+        )
+
+    audit_investigation_active = bool(focused_request)
+
     return {
         "investigation_complete": False,
-        "max_investigation_rounds": max(state["max_investigation_rounds"], state["investigation_round"] + additional_rounds,),
-        "max_evidence_rounds": max(state["max_evidence_rounds"], state["evidence_round"] + additional_rounds,),
+        "max_investigation_rounds": max(
+            state["max_investigation_rounds"],
+            state["investigation_round"] + additional_rounds,
+        ),
+        "max_evidence_rounds": max(
+            state["max_evidence_rounds"],
+            state["evidence_round"] + additional_rounds,
+        ),
+        "active_audit_request": focused_request,
+        "audit_investigation_active": (
+            audit_investigation_active
+        ),
         "status": "investigation_reopened",
     }
 
@@ -1230,6 +1734,20 @@ def finish_with_sufficient_evidence(state: IssueAgentState,):
         "audit_investigation_active": False,
         "stop_reason": "sufficient_evidence",
         "status": "investigation_complete",
+    }
+
+
+
+
+def finish_audit_investigation(state: IssueAgentState,):
+    print("\n[finish_audit_investigation]")
+    print("All fix-plan audit requests were resolved.")
+
+    return {
+        "investigation_complete": True,
+        "audit_investigation_active": False,
+        "stop_reason": "audit_requests_resolved",
+        "status": "audit_investigation_complete",
     }
 
 

@@ -8,7 +8,7 @@ from issue_agent.models import PatchEvaluation
 def evaluate_patch_and_tests(state: IssueAgentState):
     print("\n[evaluate_patch_and_tests]")
 
-    structured_model = model.with_structured_output(PatchEvaluation)
+    evaluation_model = model.bind(max_completion_tokens=3072,).with_structured_output(PatchEvaluation)
 
     prompt = f"""
 You are evaluating a proposed repository patch using the available
@@ -24,6 +24,9 @@ Patch change summary:
 
 Generated patch:
 {state["generated_patch"]}
+
+Deterministic patch validation approved:
+{state.get("patch_validation_approved", False)}
 
 Fix summary:
 {state["fix_summary"]}
@@ -83,63 +86,117 @@ Rules:
 
 1. A passing test does not prove the whole patch is production-safe.
 
-2. If test execution was skipped, do not claim any runtime behavior was validated.
+2. If test execution was skipped, do not claim any runtime behavior was
+   validated.
 
-3. If tests failed, distinguish a likely behavioral regression from
-   environment/dependency/infrastructure failure when the evidence supports it.
+3. If tests failed, distinguish a likely behavioral regression from an
+   environment, dependency, runner, or infrastructure failure when the
+   evidence supports that distinction.
 
-4. If execution timed out, treat runtime validation as incomplete.
+4. A status beginning with "skipped_" means controlled runtime validation
+   did not complete. It does NOT by itself mean the patch is behaviorally
+   incorrect.
 
-5. behavior_validated must include only behavior directly supported by
-   the available execution evidence.
+5. In particular, "skipped_dependencies_unavailable" and
+   "skipped_runner_unavailable" are environment limitations, not behavioral
+   test failures.
 
-6. unvalidated_behavior should identify important patch-related behavior
+6. If execution timed out, treat runtime validation as incomplete.
+
+7. behavior_validated must include only behavior directly supported by
+   completed execution evidence.
+
+8. unvalidated_behavior should identify important patch-related behavior
    that the selected tests did not establish.
 
-7. regression_risks must consider confirmed invariants, compatibility
+9. regression_risks must consider confirmed invariants, compatibility
    requirements, preservation requirements, and patch scope.
 
-8. additional_validation_needed should be concrete and evidence-driven.
+10. additional_validation_needed should be concrete and evidence-driven.
 
-9. ready_for_human_patch_review means the evidence is sufficient for a
-   human to review the patch/test package. It does NOT mean the patch is
-   automatically approved or safe to merge.
+11. ready_for_human_patch_review means the patch and available evidence form
+    a useful package for a human reviewer to inspect. It does NOT mean the
+    patch is automatically approved, behaviorally validated, or safe to
+    merge.
 
-10. Keep confidence calibrated. Missing, skipped, failed, or narrow test
+12. Missing repository dependencies or an unavailable repository test runner
+    should be recorded as an environment/infrastructure limitation. Such a
+    limitation may reduce confidence and leave behavior unvalidated, but it
+    does not by itself make a structurally approved patch unsuitable for
+    human review.
+
+13. Keep confidence calibrated. Missing, skipped, failed, or narrow test
     evidence should reduce confidence rather than being hand-waved away.
 
-11. Treat the deterministic test counts as authoritative facts.
+14. Treat the deterministic test counts as authoritative facts.
 
-12. Do not summarize a mixed result as "all tests failed" when
+15. Do not summarize a mixed result as "all tests failed" when
     test_pass_count is greater than zero.
 
-13. If some tests passed and others failed for an infrastructure reason,
+16. If some tests passed and others failed for an infrastructure reason,
     explicitly preserve both facts:
     - what passed,
     - what failed,
     - why the failed tests did not complete successfully.
 
-14. Do not claim that passing tests validated behavior unless those tests
+17. Do not claim that passing tests validated behavior unless those tests
     actually exercise that behavior according to the available evidence.
 """
 
-    evaluation = structured_model.invoke(prompt)
+    evaluation = evaluation_model.invoke(prompt)
+
+    behavior_validated = list(evaluation.behavior_validated)
+
+    execution_status = state["test_execution_status"]
+
+    # A skipped execution provides no runtime behavioral validation.
+    if execution_status.startswith("skipped_"):
+        behavior_validated = []
 
     ready_for_human_patch_review = (evaluation.ready_for_human_patch_review)
 
-    if not state.get("patch_validation_approved", False):
+    patch_validation_approved = state.get("patch_validation_approved",False)
+
+    # A structurally invalid/unapproved patch must never advance.
+    if not patch_validation_approved:
         ready_for_human_patch_review = False
 
-    print("Patch validation confidence:", evaluation.patch_validation_confidence,)
-    print("Ready for human patch review:", ready_for_human_patch_review,)
+    # These statuses mean test execution was attempted but could not
+    # complete because the repository's runtime environment was not
+    # available. They are not behavioral failures.
+    #
+    # If deterministic patch validation succeeded, the patch/evidence
+    # package is still appropriate for human review, with runtime
+    # behavior explicitly left unvalidated.
+    elif execution_status in {
+        "skipped_dependencies_unavailable",
+        "skipped_runner_unavailable",
+    }:
+        ready_for_human_patch_review = True
+
+    print(
+        "Test execution status:",
+        execution_status,
+    )
+
+    print(
+        "Patch validation confidence:",
+        evaluation.patch_validation_confidence,
+    )
+
+    print(
+        "Ready for human patch review:",
+        ready_for_human_patch_review,
+    )
 
     return {
         "test_evidence_summary": (evaluation.test_evidence_summary),
-        "behavior_validated": (evaluation.behavior_validated),
+        "behavior_validated": (behavior_validated),
         "unvalidated_behavior": (evaluation.unvalidated_behavior),
         "regression_risks": (evaluation.regression_risks),
         "environment_or_infrastructure_issues": (evaluation.environment_or_infrastructure_issues),
         "additional_validation_needed": (evaluation.additional_validation_needed),
         "patch_validation_confidence": (evaluation.patch_validation_confidence),
-        "ready_for_human_patch_review": ready_for_human_patch_review,
-        "status": "patch_evaluated",}
+        "ready_for_human_patch_review": (ready_for_human_patch_review),
+        "status": "patch_evaluated",
+    }

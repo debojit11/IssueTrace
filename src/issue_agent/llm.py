@@ -21,10 +21,17 @@ groq_qwen_model = ChatGroq(
 
 
 gemini_model = ChatGoogleGenerativeAI(
-    model="gemini-3.6-flash",
-    thinking_level="low",
+    model="gemma-4-31b-it",
+    # thinking_level="low",
 )
 
+gemma_model = ChatOpenAI(
+    model="gemma-4-31b",
+    api_key=os.getenv("CEREBRAS_API_KEY"),
+    base_url="https://api.cerebras.ai/v1",
+    temperature=0,
+    max_completion_tokens=12860,
+)
 
 muse_model = ChatOpenAI(
     model="muse-spark-1.2-contributor",
@@ -41,7 +48,6 @@ muse_model = ChatOpenAI(
     },
 )
 
-
 cerebras_model = ChatOpenAI(
     model="gpt-oss-120b",
     api_key=os.getenv("CEREBRAS_API_KEY"),
@@ -53,4 +59,4 @@ cerebras_model = ChatOpenAI(
 
 
 # Default / heavy workload
-model = cerebras_model
+model = gemma_model

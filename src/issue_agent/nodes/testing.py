@@ -2,8 +2,123 @@ from issue_agent.state import IssueAgentState
 from issue_agent.llm import model
 from issue_agent.models import TestExecutionPlan
 from issue_agent.github_client import (get_repository_snapshot, materialize_repository_workspace,)
-from issue_agent.test_runner import (apply_patch_to_workspace, run_pytest_targets,)
+from issue_agent.test_runner import (apply_patch_to_workspace, run_test_targets, detect_test_environment,)
 from issue_agent.nodes.patching import validate_patch_structure
+import re
+
+
+
+
+def select_test_candidate_contents(snapshot: dict[str, str], repo_files: list[str], relevance_texts: list[str], max_files: int = 12, max_chars: int = 5000,) -> dict[str, str]:
+    relevance_terms = {
+        term.lower()
+        for text in relevance_texts
+        for term in re.findall(
+            r"[A-Za-z_][A-Za-z0-9_]{3,}",
+            text,
+        )
+        if term.lower()
+        not in {
+            "already",
+            "behavior",
+            "change",
+            "file",
+            "from",
+            "issue",
+            "patch",
+            "repository",
+            "return",
+            "should",
+            "test",
+            "tests",
+            "that",
+            "this",
+            "value",
+            "with",
+        }
+    }
+
+    ranked_candidates = []
+    test_extensions = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",)
+
+    for path in repo_files:
+        path_lower = path.lower()
+
+        is_test_file = (
+            path_lower.endswith(test_extensions)
+            and (
+                "/tests/" in path_lower
+                or "/test/" in path_lower
+                or path_lower.startswith("tests/")
+                or path_lower.startswith("test/")
+                or ".test." in path_lower
+                or ".spec." in path_lower
+                or path_lower.startswith("test_")
+            )
+        )
+
+        if not is_test_file:
+            continue
+
+        content = snapshot.get(path)
+
+        if content is None:
+            continue
+
+        content_lower = content.lower()
+        score = sum(
+            content_lower.count(term)
+            for term in relevance_terms
+        )
+
+        if score:
+            ranked_candidates.append((score, path, content))
+
+    ranked_candidates.sort(
+        key=lambda item: (-item[0], item[1]),
+    )
+
+    return {
+        path: content[:max_chars]
+        for _, path, content in ranked_candidates[:max_files]
+    }
+
+
+
+
+def is_test_dependency_unavailable(result: dict) -> bool:
+    combined_output = (
+        result["stdout"]
+        + "\n"
+        + result["stderr"]
+    ).lower()
+
+    dependency_markers = (
+        "node_modules missing",
+        "no module named ",
+        "cannot find module ",
+        "'vitest' is not recognized",
+        "vitest: command not found",
+    )
+
+    return (
+        result["exit_code"] != 0
+        and any(
+            marker in combined_output
+            for marker in dependency_markers
+        )
+    )
+
+
+
+
+def filter_grounded_test_targets(test_targets: list[str], test_candidate_contents: dict[str, str],) -> list[str]:
+    return [
+        target
+        for target in test_targets
+        if target.split("::", 1)[0]
+        in test_candidate_contents
+    ]
 
 
 
@@ -15,27 +130,17 @@ def plan_tests(state: IssueAgentState):
 
     snapshot = get_repository_snapshot(state["repo_url"], state["repo_ref"],)
 
-    test_candidate_contents = {}
-
-    for path in state["repo_files"]:
-        path_lower = path.lower()
-
-        is_python_test = (
-            path_lower.endswith(".py")
-            and (
-                path_lower.startswith("test")
-                or "/test" in path_lower
-                or "tests/" in path_lower
-            )
-        )
-
-        if not is_python_test:
-            continue
-
-        content = snapshot.get(path)
-
-        if content is not None:
-            test_candidate_contents[path] = content[:6000]
+    test_candidate_contents = select_test_candidate_contents(
+        snapshot,
+        state["repo_files"],
+        [
+            state["issue_title"],
+            state["root_cause_hypothesis"],
+            state["fix_summary"],
+            state["patch_change_summary"],
+            *state["tests_to_add_or_update"],
+        ],
+    )
 
     prompt = f"""
 You are selecting repository tests to validate an already-approved patch proposal.
@@ -116,12 +221,27 @@ Rules:
 
     plan = structured_model.invoke(prompt)
 
-    print(f"Test targets: {plan.test_targets}")
+    grounded_test_targets = filter_grounded_test_targets(
+        plan.test_targets,
+        test_candidate_contents,
+    )
+
+    if grounded_test_targets != plan.test_targets:
+        print(
+            "Removed test targets without supplied source evidence:",
+            [
+                target
+                for target in plan.test_targets
+                if target not in grounded_test_targets
+            ],
+        )
+
+    print(f"Test targets: {grounded_test_targets}")
     print(f"Reason: {plan.reason}")
     print(f"Confidence: {plan.confidence}")
 
     return {
-        "test_targets": plan.test_targets,
+        "test_targets": grounded_test_targets,
         "test_reason": plan.reason,
         "test_selection_confidence": plan.confidence,
         "status": "tests_planned",
@@ -345,8 +465,38 @@ def execute_controlled_tests(state: IssueAgentState):
             "status": "test_execution_skipped",
         }
 
+    test_environment = detect_test_environment(state["test_workspace_path"])
+    print("Detected test environment:", test_environment)
+
     try:
-        result = run_pytest_targets(workspace_path=state["test_workspace_path"], test_targets=state["test_targets"], timeout_seconds=120,)
+        result = run_test_targets(workspace_path=state["test_workspace_path"], test_targets=state["test_targets"], timeout_seconds=120,)
+
+    except FileNotFoundError as exc:
+        error_message = (
+            "Required repository test runner is not available "
+            f"in the execution environment: {exc}"
+        )
+
+        print(
+            "Controlled test execution unavailable:",
+            error_message,
+        )
+
+        return {
+            "test_command": [],
+            "test_exit_code": -1,
+            "test_stdout": "",
+            "test_stderr": error_message,
+            "test_passed": False,
+            "test_timed_out": False,
+            "test_total_count": 0,
+            "test_pass_count": 0,
+            "test_fail_count": 0,
+            "test_error_count": 0,
+            "test_execution_status": "skipped_runner_unavailable",
+            "status": "test_execution_skipped",
+        }
+
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {exc}"
 
@@ -367,12 +517,30 @@ def execute_controlled_tests(state: IssueAgentState):
             "status": "test_execution_failed",
         }
 
-    if result["timed_out"]:
+    dependency_unavailable = is_test_dependency_unavailable(
+        result
+    )
+
+    print("Test stdout:")
+    print(result["stdout"])
+
+    print("Test stderr:")
+    print(result["stderr"])
+
+    print("Dependency unavailable detected:",dependency_unavailable,)
+
+    if dependency_unavailable:
+        execution_status = "skipped_dependencies_unavailable"
+    elif result["timed_out"]:
         execution_status = "timed_out"
     elif result["passed"]:
         execution_status = "passed"
     else:
         execution_status = "failed"
+
+    print(
+    "Test execution status:",
+    execution_status,)
 
     print("Command:", result["command"])
     print("Exit code:", result["exit_code"])
@@ -391,5 +559,9 @@ def execute_controlled_tests(state: IssueAgentState):
         "test_fail_count": result["fail_count"],
         "test_error_count": result["error_count"],
         "test_execution_status": execution_status,
-        "status": "tests_executed",
+                "status": (
+            "test_execution_skipped"
+            if execution_status == "skipped_dependencies_unavailable"
+            else "tests_executed"
+        ),
     }

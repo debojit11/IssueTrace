@@ -2,15 +2,38 @@ from issue_agent.graph import builder
 from langgraph.types import Command
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 import asyncio
+import argparse
+from datetime import datetime, timezone
 from issue_agent.mcp_runtime import mcp_client
 
 
-async def main():
-    initial_state = {
-        # User input
+BENCHMARK_CASES = {
+    "typer": {
         "repo_url": "https://github.com/fastapi/typer",
         "repo_ref": "959a356fec72cedcfd4ee3f84790789f8e961989",
         "issue_number": 1787,
+    },
+    "dockhand": {
+        "repo_url": "https://github.com/Finsys/dockhand",
+        "repo_ref": "v1.0.32",
+        "issue_number": 1162,
+    },
+    "skills": {
+        "repo_url": "https://github.com/vercel-labs/skills",
+        "repo_ref": "65658a84d05961bbd0e2ea1afedb976946131315",
+        "issue_number": 1808,
+    },
+}
+
+
+async def main(case_name, thread_id, resume=False):
+    benchmark = BENCHMARK_CASES[case_name]
+
+    initial_state = {
+        # User input
+        "repo_url": benchmark["repo_url"],
+        "repo_ref": benchmark["repo_ref"],
+        "issue_number": benchmark["issue_number"],
         "evaluation_mode": True,
 
         # Issue data
@@ -124,6 +147,13 @@ async def main():
         "fix_plan_investigation_round": 0,
         "max_fix_plan_investigations": 2,
         "audit_investigation_active": False,
+        "active_audit_request": "",
+        "resolved_audit_requests": [],
+        "resolved_audit_evidence": [],
+
+        # Fix-plan evidence boundary
+        "fix_plan_blocked": False,
+        "fix_plan_block_reason": "",
 
         # Patch generation
         "patch_target_file": "",
@@ -189,9 +219,11 @@ async def main():
         "status": "started",
     }
 
-    config = {"configurable": {"thread_id": "typer-1787-m8-retrieval-final-9",}}
+    config = {"configurable": {"thread_id": thread_id,}}
 
-    resume = False
+    print("Benchmark case:", case_name)
+    print("Thread ID:", thread_id)
+    print("Resume:", resume)
 
     async with AsyncSqliteSaver.from_conn_string("issuetrace_checkpoints.sqlite") as checkpointer:
         graph = builder.compile(checkpointer=checkpointer,)
@@ -342,4 +374,18 @@ async def main():
             await mcp_client.close()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--case",
+        choices=BENCHMARK_CASES,
+        default="typer",
+    )
+    parser.add_argument("--thread-id", default="")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    thread_id = args.thread_id or (
+        f"{args.case}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    )
+
+    asyncio.run(main(args.case, thread_id, args.resume))

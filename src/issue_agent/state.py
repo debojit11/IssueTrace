@@ -117,6 +117,13 @@ class IssueAgentState(TypedDict):
     fix_plan_investigation_round: int
     max_fix_plan_investigations: int
     audit_investigation_active: bool
+    active_audit_request: str
+    resolved_audit_requests: list[str]
+    resolved_audit_evidence: list[str]
+
+    # Fix-plan evidence boundary
+    fix_plan_blocked: bool
+    fix_plan_block_reason: str
 
     # Patch generation
     patch_target_file: str

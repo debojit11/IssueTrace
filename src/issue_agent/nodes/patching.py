@@ -1,14 +1,88 @@
 from issue_agent.state import IssueAgentState
 from issue_agent.llm import model
-from issue_agent.models import (PatchProposal,PatchValidation,)
+from issue_agent.models import (PatchProposal,PatchValidation,PatchOccurrenceChoice,)
 from issue_agent.github_client import get_repository_snapshot
 from issue_agent.patch_utils import build_unified_diff
 import re
 
 
 
+
+
+
+def find_snippet_occurrences(source: str, snippet: str,) -> list[int]:
+    positions = []
+    search_start = 0
+
+    while True:
+        position = source.find(snippet, search_start,)
+
+        if position == -1:
+            break
+
+        positions.append(position)
+        search_start = position + 1
+
+    return positions
+
+
+
+
+
+
+
+def format_occurrence_contexts(source: str, snippet: str, positions: list[int], context_lines: int = 5,) -> str:
+    source_lines = source.splitlines()
+    sections = []
+
+    for occurrence_index, position in enumerate(positions):
+        start_line = source.count("\n", 0, position,)
+
+        end_position = position + len(snippet)
+
+        end_line = source.count("\n", 0, end_position,)
+
+        context_start = max(0, start_line - context_lines,)
+
+        context_end = min(len(source_lines),  end_line + context_lines + 1,)
+
+        context = "\n".join(
+            f"{line_index + 1}: {source_lines[line_index]}"
+            for line_index in range(
+                context_start,
+                context_end,
+            )
+        )
+
+        sections.append(
+            f"""
+Occurrence {occurrence_index}:
+
+<CONTEXT>
+{context}
+</CONTEXT>
+""".strip())
+
+    return "\n\n".join(sections)
+
+
+
+
+
+
 def generate_patch_proposal(state: IssueAgentState):
     print("\n[generate_patch_proposal]")
+
+    print("files_to_modify:", state["files_to_modify"])
+    print(
+        "candidate_files_to_modify:",
+        state["candidate_files_to_modify"],
+    )
+    print("fix_summary:", state["fix_summary"])
+    print(
+        "recommended_changes:",
+        state["recommended_changes"],
+    )
 
     confirmed_files = state["files_to_modify"]
 
@@ -28,7 +102,24 @@ def generate_patch_proposal(state: IssueAgentState):
 
     target_file = confirmed_files[0]
 
-    structured_model = model.with_structured_output(PatchProposal)
+    snapshot = get_repository_snapshot(
+        state["repo_url"],
+        state["repo_ref"],
+    )
+
+    target_content = snapshot.get(target_file)
+
+    if target_content is None:
+        raise ValueError(
+            "Confirmed patch target not found in historical snapshot: "
+            f"{target_file}"
+        )
+
+    patch_model = model.bind(
+        max_completion_tokens=4096,
+    ).with_structured_output(
+        PatchProposal
+    )
 
     prompt = f"""
 You are generating a patch proposal for an approved software fix plan.
@@ -40,6 +131,12 @@ Confirmed writable files:
 
 Target file:
 {target_file}
+
+Exact historical contents of the target file:
+
+<TARGET_SOURCE>
+{target_content}
+</TARGET_SOURCE>
 
 Approved fix summary:
 {state["fix_summary"]}
@@ -68,9 +165,6 @@ Compatibility requirements:
 Preservation requirements:
 {state["preservation_requirements"]}
 
-Inspected files:
-{state["inspected_files"]}
-
 Rules:
 
 1. target_file must be exactly:
@@ -82,24 +176,37 @@ Rules:
 
 4. Do NOT generate unified-diff syntax.
 
-5. original_snippet must be copied verbatim from the inspected target file.
+5. original_snippet must be copied EXACTLY and VERBATIM from
+   <TARGET_SOURCE>.
 
-6. replacement_snippet must contain only the approved modification.
+6. Do not reconstruct original_snippet from evidence, memory, another
+   inspected file, or the issue description.
 
-7. Keep the replacement as small as practical. Do not rewrite the whole file.
+7. Prefer the smallest exact snippet containing the approved modification.
 
-8. Do not invent unrelated refactors, helpers, APIs, logging, migrations,
-   dependencies, or behavior outside the approved fix plan.
+8. If the desired expression occurs more than once, it is acceptable for
+   original_snippet to occur more than once. A later deterministic step will
+   select the correct occurrence.
 
-9. Preserve all confirmed invariants, compatibility requirements,
-   and preservation requirements.
+9. Do not alter whitespace, annotations, comments, quoting, or formatting in
+   original_snippet.
 
-10. If the approved plan does not contain enough evidence to safely write
-    an exact source replacement, use low confidence rather than inventing
-    implementation details.
+10. replacement_snippet must correspond exactly to original_snippet and
+    contain only the approved modification.
+
+11. Keep the replacement as small as practical.
+
+12. Do not invent unrelated refactors, helpers, APIs, logging, migrations,
+    dependencies, or behavior outside the approved fix plan.
+
+13. Preserve all confirmed invariants, compatibility requirements, and
+    preservation requirements.
+
+14. If the approved plan does not contain enough evidence to safely write
+    the modification, use low confidence rather than inventing behavior.
 """
 
-    proposal = structured_model.invoke(prompt)
+    proposal = patch_model.invoke(prompt)
 
     if proposal.target_file != target_file:
         raise ValueError(
@@ -107,32 +214,238 @@ Rules:
             f"{proposal.target_file}"
         )
 
-    snapshot = get_repository_snapshot(state["repo_url"], state["repo_ref"],)
-
-    target_content = snapshot.get(target_file)
-
-    if target_content is None:
-        raise ValueError(
-            "Confirmed patch target not found in historical snapshot: "
-            f"{target_file}"
-        )
-
     original_snippet = proposal.original_snippet
 
-    match_count = target_content.count(original_snippet)
+    occurrence_positions = find_snippet_occurrences(
+        target_content,
+        original_snippet,
+    )
 
+    match_count = len(occurrence_positions)
+
+    print("\nPATCH DEBUG")
+    print("Original snippet:")
+    print(repr(original_snippet))
+    print("Snippet length:", len(original_snippet))
+    print("Match count:", match_count)
+
+    # The patch model may occasionally copy a snippet from another
+    # inspected file even though the modification target is correct.
+    #
+    # Do not weaken exact-match validation. Give it one narrowly scoped
+    # grounding repair using only the confirmed historical target file.
     if match_count == 0:
-        raise ValueError("Patch proposal original_snippet does not match the historical target file.")
+        print(
+            "Original snippet was not found in the confirmed target file. "
+            "Attempting one fresh target-file-only grounding repair."
+        )
+
+        repair_model = model.bind(max_completion_tokens=2048,).with_structured_output(PatchProposal)
+
+        repair_prompt = f"""
+You are generating a FRESH source-grounded patch proposal.
+
+Ignore any previous patch proposal completely.
+
+There is exactly ONE writable repository file:
+
+{target_file}
+
+The exact historical contents of that file are:
+
+<TARGET_SOURCE>
+{target_content}
+</TARGET_SOURCE>
+
+The already-approved fix is:
+
+Fix summary:
+{state["fix_summary"]}
+
+Recommended changes:
+{state["recommended_changes"]}
+
+Generate the smallest exact replacement needed to implement ONLY that
+approved fix.
+
+Rules:
+
+1. target_file must be exactly:
+   {target_file}
+
+2. original_snippet MUST be copied character-for-character from
+   <TARGET_SOURCE>.
+
+3. Use ONLY text visible inside <TARGET_SOURCE> when constructing
+   original_snippet.
+
+4. Do not use code from any other repository file.
+
+5. Do not reconstruct source from memory.
+
+6. Prefer a small snippet from the exact function or block described by
+   the approved fix.
+
+7. original_snippet may occur more than once. Do not make it artificially
+   large merely to force uniqueness.
+
+8. replacement_snippet must directly replace original_snippet and contain
+   only the approved modification.
+
+9. Preserve all unchanged whitespace and source text exactly.
+
+10. Do not generate unified-diff syntax.
+
+11. Do not redesign, refactor, or broaden the approved fix.
+
+12. If you cannot identify exact source text in <TARGET_SOURCE>, return low
+    confidence. Never substitute source from another file.
+"""
+
+        repaired_proposal = repair_model.invoke(repair_prompt)
+
+        if repaired_proposal.target_file != target_file:
+            raise ValueError(
+                "Patch grounding repair targeted an unapproved file: "
+                f"{repaired_proposal.target_file}"
+            )
+
+        proposal = repaired_proposal
+        original_snippet = proposal.original_snippet
+
+        occurrence_positions = find_snippet_occurrences(target_content, original_snippet,)
+
+        match_count = len(occurrence_positions)
+
+        print("\nPATCH REPAIR DEBUG")
+        print("Repaired original snippet:")
+        print(repr(original_snippet))
+        print("Repaired snippet length:",
+            len(original_snippet),)
+        print("Repaired match count:",
+            match_count,)
+
+        if match_count == 0:
+            raise ValueError(
+                "Patch proposal original_snippet still does not match "
+                "the historical target file after one fresh grounding "
+                "repair."
+            )
+
+    selected_position = occurrence_positions[0]
 
     if match_count > 1:
-        raise ValueError("Patch proposal original_snippet is ambiguous because it appears multiple times in the historical target file.")
+        print(
+            "Ambiguous snippet detected. "
+            "Selecting the intended source occurrence."
+        )
 
-    modified_content = target_content.replace(original_snippet, proposal.replacement_snippet, 1,)
+        occurrence_contexts = format_occurrence_contexts(
+            target_content,
+            original_snippet,
+            occurrence_positions,
+        )
 
-    generated_patch = build_unified_diff(target_content, modified_content, target_file,)
+        occurrence_model = model.with_structured_output(
+            PatchOccurrenceChoice,
+            method="json_schema",
+            strict=True,
+        )
 
-    print("Patch target:", proposal.target_file)
-    print("Patch confidence:", proposal.confidence)
+        occurrence_prompt = f"""
+Task: Identify which identical source occurrence is the intended
+location for the already-approved software modification.
+
+Do NOT redesign the fix.
+Do NOT propose new code.
+Do NOT modify the patch.
+Choose only the occurrence that corresponds to the approved change.
+
+Target file:
+{target_file}
+
+Approved fix summary:
+{state["fix_summary"]}
+
+Recommended changes:
+{state["recommended_changes"]}
+
+Original snippet selected for replacement:
+
+<ORIGINAL_SNIPPET>
+{original_snippet}
+</ORIGINAL_SNIPPET>
+
+The snippet occurs {match_count} times in the target file.
+
+Candidate occurrences with surrounding repository context:
+
+{occurrence_contexts}
+
+Rules:
+
+- occurrence_index is zero-based.
+- Choose only from the provided occurrences.
+- Use the enclosing function, branch, and surrounding code to identify
+  the location described by the approved fix plan.
+- Do not choose based only on occurrence order.
+- Return only the structured result required by the schema.
+
+Select the intended occurrence now.
+"""
+
+        occurrence_choice = occurrence_model.invoke(
+            occurrence_prompt
+        )
+
+        selected_index = (
+            occurrence_choice.occurrence_index
+        )
+
+        if not 0 <= selected_index < match_count:
+            raise ValueError(
+                "Patch occurrence selector returned an invalid "
+                f"index: {selected_index}"
+            )
+
+        selected_position = (
+            occurrence_positions[selected_index]
+        )
+
+        print(
+            "Selected occurrence:",
+            selected_index,
+        )
+        print(
+            "Selection reason:",
+            occurrence_choice.reason,
+        )
+
+    selected_end = (
+        selected_position
+        + len(original_snippet)
+    )
+
+    modified_content = (
+        target_content[:selected_position]
+        + proposal.replacement_snippet
+        + target_content[selected_end:]
+    )
+
+    generated_patch = build_unified_diff(
+        target_content,
+        modified_content,
+        target_file,
+    )
+
+    print(
+        "Patch target:",
+        proposal.target_file,
+    )
+    print(
+        "Patch confidence:",
+        proposal.confidence,
+    )
 
     return {
         "patch_target_file": proposal.target_file,

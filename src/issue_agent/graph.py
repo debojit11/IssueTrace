@@ -9,6 +9,7 @@ from issue_agent.nodes.investigation import (
     assess_evidence,
     reopen_investigation,
     finish_with_sufficient_evidence,
+    finish_audit_investigation,
     finish_due_to_budget,
 )
 from issue_agent.nodes.constraints import analyze_constraints
@@ -18,6 +19,7 @@ from issue_agent.nodes.fix_planning import (
     audit_fix_plan,
     prepare_fix_plan_revision,
     prepare_audit_investigation,
+    finish_fix_plan_blocked,
 )
 from issue_agent.nodes.patching import (
     generate_patch_proposal,
@@ -45,6 +47,8 @@ from issue_agent.routing import (
     route_after_assessment,
     route_after_fix_plan_audit,
     route_after_human_patch_review,
+    route_after_patch_validation,
+    finish_invalid_patch,
 )
 
 
@@ -66,6 +70,8 @@ builder.add_node("analyze_root_cause", analyze_root_cause,)
 builder.add_node("assess_evidence", assess_evidence,)
 
 builder.add_node("finish_with_sufficient_evidence", finish_with_sufficient_evidence,)
+
+builder.add_node("finish_audit_investigation", finish_audit_investigation,)
 
 builder.add_node("finish_due_to_budget", finish_due_to_budget,)
 
@@ -109,6 +115,12 @@ builder.add_node("finish_patch_approved_review", finish_patch_approved_review,)
 
 builder.add_node("finish_patch_rejected_review",finish_patch_rejected_review,)
 
+builder.add_node("finish_fix_plan_blocked", finish_fix_plan_blocked)
+
+builder.add_node("route_after_patch_validation", route_after_patch_validation)
+
+builder.add_node("finish_invalid_patch", finish_invalid_patch)
+
 
 builder.add_edge(
     START,
@@ -151,12 +163,18 @@ builder.add_conditional_edges(
     {
         "continue": "plan_investigation",
         "sufficient": "finish_with_sufficient_evidence",
+        "audit_resolved": "finish_audit_investigation",
         "budget_exhausted": "finish_due_to_budget",
     },
 )
 
 builder.add_edge(
     "finish_with_sufficient_evidence",
+    "analyze_constraints",
+)
+
+builder.add_edge(
+    "finish_audit_investigation",
     "analyze_constraints",
 )
 
@@ -187,6 +205,7 @@ builder.add_conditional_edges(
         "approved": "human_review",
         "investigate": "prepare_audit_investigation",
         "revise": "prepare_fix_plan_revision",
+        "blocked": "finish_fix_plan_blocked",
         "budget_exhausted": "human_review",
     },
 )
@@ -199,6 +218,11 @@ builder.add_edge(
 builder.add_edge(
     "prepare_fix_plan_revision",
     "generate_fix_plan",
+)
+
+builder.add_edge(
+    "finish_fix_plan_blocked",
+    END,
 )
 
 builder.add_conditional_edges(
@@ -226,9 +250,18 @@ builder.add_edge(
     "validate_patch_proposal",
 )
 
-builder.add_edge(
+builder.add_conditional_edges(
     "validate_patch_proposal",
-    "plan_tests",
+    route_after_patch_validation,
+    {
+        "approved": "plan_tests",
+        "rejected": "finish_invalid_patch",
+    },
+)
+
+builder.add_edge(
+    "finish_invalid_patch",
+    END,
 )
 
 builder.add_edge(

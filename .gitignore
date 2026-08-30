@@ -45,3 +45,10 @@ test_controlled_runner.py
 test_execute_node.py
 test_tools.py
 test_qwen_triage.py
+debug_test_runner.py
+debug_reopen.py
+debug_fix_strategy.py
+debug_route_assessment.py
+debug_patch_evaluation.py
+debug_fix_plan_block.py
+helpers/

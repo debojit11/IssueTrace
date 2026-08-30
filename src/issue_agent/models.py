@@ -67,37 +67,43 @@ class InvestigationDecision(BaseModel):
 class RootCauseHypothesis(BaseModel):
     hypothesis: str = Field(
         description=(
-            "A concise explanation of the most likely root cause."
+            "Most likely root cause in at most two concise sentences. "
+            "Do not repeat supporting evidence."
         )
     )
 
     supporting_evidence: list[str] = Field(
+        max_length=5,
         description=(
-            "Evidence from inspected repository content that supports "
-            "the hypothesis."
+            "Up to 5 concise facts directly established by inspected "
+            "repository content. One fact per item."
         )
     )
 
     contradicting_evidence: list[str] = Field(
+        max_length=3,
         description=(
-            "Evidence that weakens or contradicts the hypothesis."
+            "Up to 3 concise inspected facts that materially weaken or "
+            "contradict the hypothesis. Empty when none exist."
         )
     )
 
     inferences: list[str] = Field(
-            description=(
-                "Reasoning derived from the inspected evidence but not "
-                "directly stated or demonstrated by repository content."
-            )
-        )
-
-    missing_evidence: list[str] = Field(
+        max_length=3,
         description=(
-            "Important evidence that has not yet been inspected "
-            "and would materially improve confidence."
+            "Up to 3 concise conclusions inferred from inspected evidence "
+            "but not directly demonstrated by repository content."
         )
     )
 
+    missing_evidence: list[str] = Field(
+        max_length=3,
+        description=(
+            "Up to 3 MATERIAL unresolved evidence gaps that could change "
+            "the root-cause conclusion. Do not include optional "
+            "corroboration."
+        )
+    )
 
     confidence: Literal[
         "low",
@@ -129,95 +135,133 @@ class EvidenceAssessment(BaseModel):
     )
 
 
+class AuditRequestAssessment(BaseModel):
+    request_resolved: bool = Field(
+        description=(
+            "Whether directly inspected repository evidence answers the "
+            "current fix-plan audit investigation request well enough that "
+            "the request no longer requires further repository inspection."
+        )
+    )
+
+    reason: str = Field(
+        description=(
+            "Short explanation of why the active audit request is or is not "
+            "resolved by the inspected evidence."
+        )
+    )
+
+
 class ConstraintAnalysis(BaseModel):
     """
-    Structured analysis of the constraints, invariants, compatibility needs,
-    and risky assumptions that should shape a safe production fix.
+    Structured analysis of implementation constraints for a safe fix.
     """
 
     confirmed_invariants: list[str] = Field(
+        default_factory=list,
+        max_length=8,
         description=(
-            "Constraints or invariants directly supported by inspected "
-            "repository evidence and that the final fix must preserve."
-        )
+            "Directly supported repository invariants the fix must preserve."
+        ),
     )
 
     inferred_constraints: list[str] = Field(
+        default_factory=list,
+        max_length=6,
         description=(
-            "Likely constraints inferred from the inspected evidence or "
-            "system design but not yet directly confirmed by repository content."
-        )
+            "Likely but not directly confirmed constraints."
+        ),
     )
 
     compatibility_requirements: list[str] = Field(
+        default_factory=list,
+        max_length=6,
         description=(
-            "Existing interfaces, workflows, environments, configurations, "
-            "or behaviors that the final fix must remain compatible with."
-        )
+            "Compatibility requirements grounded in available evidence."
+        ),
     )
 
     preservation_requirements: list[str] = Field(
+        default_factory=list,
+        max_length=6,
         description=(
-            "Files, runtime state, user data, side effects, or existing "
-            "behavior that must not be unintentionally removed or broken."
-        )
+            "Existing behavior or state that must not be unintentionally broken."
+        ),
     )
 
     risky_assumptions: list[str] = Field(
+        default_factory=list,
+        max_length=6,
         description=(
-            "Assumptions that could make a proposed fix unsafe, incomplete, "
-            "or incorrect if they turn out to be false."
-        )
+            "Material assumptions that could make the fix unsafe if false."
+        ),
     )
 
     additional_evidence_needed: list[str] = Field(
+        default_factory=list,
+        max_length=6,
         description=(
-            "Specific repository evidence that should be inspected before "
-            "confidently selecting or approving a fix strategy."
-        )
+            "Specific unresolved repository evidence still needed."
+        ),
     )
 
-    confidence: Literal["low", "medium", "high",]
+    confidence: Literal[
+        "low",
+        "medium",
+        "high",
+    ]
 
 
 class FixStrategyEvaluation(BaseModel):
     candidate_strategies: list[str] = Field(
+        min_length=2,
+        max_length=4,
         description=(
-            "Distinct plausible fix strategies supported by the current "
-            "evidence and constraint analysis."
-        )
+            "Between 2 and 4 genuinely distinct plausible fix strategies "
+            "supported by the current evidence and constraint analysis."
+        ),
     )
 
     rejected_strategies: list[str] = Field(
+        default_factory=list,
+        max_length=4,
         description=(
-            "Candidate strategies that should not be used because they "
-            "violate evidence, compatibility requirements, preservation "
+            "Up to 4 candidate strategies that should not be used because "
+            "they violate evidence, compatibility requirements, preservation "
             "requirements, or rely on unsafe assumptions."
-        )
+        ),
     )
 
     selected_strategy: str = Field(
+        min_length=1,
         description=(
-            "The safest and best-supported fix strategy among the "
-            "considered candidates."
-        )
+            "The safest and best-supported fix strategy among the considered "
+            "candidates. This must never be empty."
+        ),
     )
 
     selection_reason: str = Field(
+        min_length=1,
         description=(
-            "Why the selected strategy is preferred over the rejected "
-            "alternatives."
-        )
+            "Concise explanation of why the selected strategy is preferred "
+            "over the alternatives. This must never be empty."
+        ),
     )
 
     unresolved_strategy_risks: list[str] = Field(
+        default_factory=list,
+        max_length=4,
         description=(
-            "Remaining risks or uncertainties that could still affect "
-            "the selected strategy."
-        )
+            "Up to 4 remaining material risks or uncertainties that could "
+            "still affect the selected strategy."
+        ),
     )
 
-    confidence: Literal["low", "medium", "high",]
+    confidence: Literal[
+        "low",
+        "medium",
+        "high",
+    ]
 
 
 class FixPlan(BaseModel):
@@ -402,6 +446,24 @@ class PatchProposal(BaseModel):
         description=(
             "Confidence that this exact source replacement is supported "
             "by the inspected evidence and approved fix plan."
+        )
+    )
+
+
+
+
+class PatchOccurrenceChoice(BaseModel):
+    occurrence_index: int = Field(
+        description=(
+            "Zero-based index of the matching source occurrence that "
+            "corresponds to the approved modification."
+        )
+    )
+
+    reason: str = Field(
+        description=(
+            "Concise explanation of why this occurrence is the intended "
+            "location for the approved modification."
         )
     )
 

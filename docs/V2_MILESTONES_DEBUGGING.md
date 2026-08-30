@@ -16,9 +16,9 @@ deeper reasoning
 
 At the time of this document:
 
-- V2 Milestones 1–8 are complete.
-- Milestone 9 — Evidence Sufficiency Calibration — is next.
-- Branch / pull-request creation remains deferred to Milestone 10.
+- V2 Milestones 1–9 are complete.
+- Milestone 9 includes the final evidence, patch, testing, and workflow-stabilization work.
+- Branch / pull-request creation remains optional, paused, and deferred to Milestone 10.
 
 The guiding safety principle is that adding write-oriented capabilities must not weaken the evidence discipline established in V1.
 
@@ -1307,7 +1307,7 @@ The repeated demand for redundant runtime confirmation is carried into M9 as an 
 
 ## Status
 
-**Next milestone — not yet implemented.**
+**Complete — stabilization candidate.**
 
 ## Goal
 
@@ -1332,7 +1332,829 @@ The first concrete calibration target comes directly from M8:
 
 > If inspected source establishes a complete causal chain from symptom → execution path → concrete defect, and no contradictory evidence exists, runtime/test evidence should be optional corroboration rather than a mandatory prerequisite for fix-plan approval.
 
-M9 should reduce redundant evidence demands without weakening the ability to remain inconclusive when a missing observation could materially change the proposed fix.
+M9 began as evidence-sufficiency calibration, but the integrated benchmark runs expanded it into the final stabilization milestone for the complete patch/test/human-review workflow.
+
+The goal remained deliberately narrower than building a production autonomous coding agent:
+
+```text
+investigate before proposing a fix
+→ distinguish discovery from inspected evidence
+→ stop rather than invent missing implementation details
+→ generate and validate a bounded patch
+→ run only controlled tests in an isolated historical workspace
+→ preserve meaningful human approval boundaries
+```
+
+The main engineering rule that emerged during M9 was:
+
+> Fix deterministic workflow defects in code. Do not answer every stochastic model miss with another field, node, agent, or loop.
+
+## Initial Skills #1808 calibration target
+
+The main early M9 benchmark was:
+
+```text
+repository: vercel-labs/skills
+issue: #1808
+ref: 65658a84d05961bbd0e2ea1afedb976946131315
+```
+
+The investigation efficiently established the important failure chain:
+
+```text
+skills update
+→ buildUpdateInstallSource / buildLocalUpdateSource
+→ shorthand GitHub source passed to skills add
+→ shorthand parsed again using current GH_HOST
+→ public github.com lock entry can resolve against GitHub Enterprise
+```
+
+One narrow strategy investigated during this phase was to prefer the stored fully-qualified `entry.sourceUrl || entry.source` in the `skillPath` path while preserving:
+
+- normal/new-install `GH_HOST` behavior,
+- GitHub Enterprise compatibility,
+- refs and subpaths,
+- locked skill identity,
+- non-GitHub source handling.
+
+The benchmark was useful because a locally plausible URL change was not enough. The plan also had to preserve the identity and compatibility semantics recorded in the lock entry.
+
+## Gemma model experiments and bounded root-cause output
+
+Cerebras Gemma 4 31B was strategically stronger than GPT-OSS on the Skills benchmark, but early structured-output calls showed pathological completion behavior. Calls reached exact 8k, 12k, and even 20k completion ceilings with `reasoning_tokens=0`.
+
+The root-cause stage was tightened by:
+
+- making the `analyze_root_cause()` prompt concise and direct,
+- bounding `RootCauseHypothesis` list lengths,
+- limiting the hypothesis to two concise sentences,
+- binding the root-cause node to approximately 3072 maximum completion tokens.
+
+This made the normal root-cause output shorter and more stable. In successful Skills runs, one direct read of `src/update-source.ts` was enough to establish the core mechanism.
+
+The global Cerebras configuration used during this period was approximately:
+
+```python
+ChatOpenAI(
+    model="gemma-4-31b",
+    api_key=os.getenv("CEREBRAS_API_KEY"),
+    base_url="https://api.cerebras.ai/v1",
+    temperature=0.2,
+    max_completion_tokens=12860,
+)
+```
+
+Specific nodes retained lower per-node completion limits where appropriate.
+
+Google-hosted Gemma also reasoned well, but the available paid tier's 16k input TPM limit repeatedly caused rate-limit failures during the heavy workflow. Cerebras therefore remained the practical provider for full runs.
+
+## Request-level audit investigation
+
+The fix-plan auditor could emit a material request such as:
+
+```text
+Inspect appendFolderAndRef and verify that a full URL with a subpath/ref
+is handled without being reinterpreted through GH_HOST.
+```
+
+Before M9, the planner could wander into unrelated tests or files instead of answering that exact request.
+
+M9 added request-level audit state:
+
+```text
+active_audit_request: str
+resolved_audit_requests: list[str]
+resolved_audit_evidence: list[str]
+audit_investigation_active: bool
+```
+
+These are current state values, not additive reducer fields.
+
+`prepare_audit_investigation()` now selects the first unresolved request and activates focused investigation. `plan_investigation()` receives only that current objective instead of trying to solve every audit request simultaneously.
+
+`extract_audit_symbols()` recognizes both backticked and single-quoted identifiers. An audit-symbol search may deliberately lead back to a previously inspected file when the new request asks a different question about code in that file.
+
+## Semantic audit-request resolution
+
+A successful `read_file` does not automatically resolve an audit request.
+
+M9 introduced `AuditRequestAssessment` and a separate structured audit-request assessment inside `assess_evidence()`:
+
+```text
+request_resolved: bool
+reason: str
+```
+
+After a successful read, the model decides only whether the current request was directly answered by the inspected content.
+
+This was validated in a Skills run:
+
+```text
+search_repository('appendFolderAndRef')
+→ read_file('src/update-source.ts')
+→ Audit request resolved: True
+```
+
+The resolution correctly noted that `appendFolderAndRef` uses `supportsAppendedSubpath`, which explicitly handles HTTP/HTTPS GitHub/GitLab URLs.
+
+Question text alone was not enough for downstream reasoning. Constraint analysis could later recreate the same resolved fact as a risky assumption. M9 therefore added `resolved_audit_evidence`, where each entry records both the request and the semantic resolution:
+
+```text
+Request: Inspect appendFolderAndRef...
+Resolution: inspected src/update-source.ts shows that
+supportsAppendedSubpath recognizes the relevant full URL forms...
+```
+
+Constraint analysis receives those resolution summaries and is instructed not to resurrect a directly resolved fact as missing evidence unless later inspected evidence contradicts it.
+
+## Human feedback propagation
+
+`reopen_investigation()` was corrected so that:
+
+- an unresolved `active_audit_request` remains the focused objective,
+- otherwise explicit human `investigate_more` feedback becomes the focused request,
+- generic human investigation remains generic when neither exists.
+
+This preserved the distinction between machine-requested audit evidence and new human feedback.
+
+## Focused reread boundary
+
+Focused rereads are sometimes necessary: the same file may need to be read again for a new reviewer question.
+
+Allowing unlimited rereads created repeated loops, especially in the failing Typer investigation. M9 therefore bounded both exact-path and audit-symbol rereads without adding another state field:
+
+```text
+the file has been inspected exactly once
+→ one focused reread is allowed
+
+the file already appears twice in inspected_files
+→ another focused reread is rejected
+```
+
+The existing `inspected_files` history is sufficient to enforce this boundary.
+
+## Explicit completion when all audit requests are resolved
+
+Request resolution previously updated state but could still leave routing dependent on generic root-cause sufficiency/budget logic.
+
+M9 added:
+
+```text
+status: audit_investigation_resolved
+```
+
+when the final active audit request is resolved.
+
+`route_after_assessment()` now returns:
+
+```text
+audit_resolved
+```
+
+and the graph routes through:
+
+```text
+finish_audit_investigation()
+→ analyze_constraints
+```
+
+The terminal audit-investigation state records:
+
+```text
+investigation_complete: True
+audit_investigation_active: False
+stop_reason: audit_requests_resolved
+status: audit_investigation_complete
+```
+
+This prevents the final resolved request from consuming another planner round merely because the generic evidence assessor has a different opinion.
+
+## Duplicate exact snippet handling
+
+Patch generation encountered a deterministic ambiguity in Skills. Gemma proposed a small exact `original_snippet` that appeared twice in `src/update-source.ts`.
+
+Prompting the model to make the snippet unique produced oversized replacements and did not reliably solve the ambiguity. Falling back to:
+
+```python
+source.replace(snippet, replacement, 1)
+```
+
+would silently modify the first occurrence even when the second was intended.
+
+M9 introduced `PatchOccurrenceChoice` and deterministic occurrence handling:
+
+1. find every exact character position of `original_snippet`,
+2. provide bounded surrounding source context for each identical occurrence,
+3. ask a structured model for the intended zero-based occurrence,
+4. validate the chosen index,
+5. perform deterministic slice replacement at that exact position.
+
+The Skills validation produced:
+
+```text
+Match count: 2
+Selected occurrence: 1
+Patch target: src/update-source.ts
+Patch confidence: high
+```
+
+The resulting patch passed deterministic structure checks and semantic validation. Exact-source validation was not weakened.
+
+## JavaScript/TypeScript controlled testing
+
+The original test planner scanned only Python `.py` tests. Skills therefore produced no targets even though TypeScript tests existed.
+
+Candidate discovery was expanded to recognize:
+
+```text
+.py
+.ts
+.tsx
+.js
+.jsx
+.mjs
+.cjs
+```
+
+and common test locations/patterns:
+
+```text
+/tests/
+/test/
+.test.
+.spec.
+```
+
+The evidence rule remained unchanged:
+
+> A filename can discover a candidate, but a target can be selected only when supplied source content demonstrates relevance.
+
+The controlled runner was generalized to detect and execute:
+
+- Python/pytest,
+- JavaScript/Vitest,
+- npm,
+- pnpm,
+- Bun,
+- Corepack fallback,
+- Windows executable variants such as `.cmd`.
+
+It does not install missing dependencies.
+
+## Safe termination for unresolved fix-plan evidence
+
+Dockhand #1162 exposed a deterministic routing defect.
+
+The fix-plan auditor could return:
+
+```text
+needs_more_investigation: True
+```
+
+but when the allowed audit-investigation rounds were exhausted, routing fell through to fix-plan revision. That encouraged IssueTrace to revise around missing Hawser source evidence and invent cross-repository implementation details.
+
+M9 added:
+
+```text
+fix_plan_blocked: bool
+fix_plan_block_reason: str
+```
+
+and the terminal node:
+
+```text
+finish_fix_plan_blocked()
+```
+
+Routing now follows:
+
+```text
+needs investigation + budget available
+→ prepare_audit_investigation
+
+needs investigation + budget exhausted
+→ finish_fix_plan_blocked
+→ END
+```
+
+The full audit branch is:
+
+```text
+audit_fix_plan
+   ├─ approved → human_review
+   ├─ investigate → prepare_audit_investigation
+   ├─ revise → prepare_fix_plan_revision
+   ├─ blocked → finish_fix_plan_blocked → END
+   └─ revision budget exhausted → human_review
+```
+
+A zero-API routing test confirmed:
+
+```text
+Route: blocked
+fix_plan_blocked: True
+status: fix_plan_blocked
+```
+
+This is a deterministic safety improvement and remains part of M9.
+
+## Invalid-patch termination before test planning
+
+Typer #1787 exposed another graph defect. A patch could have:
+
+```text
+patch_validation_approved: False
+```
+
+while the graph still followed an unconditional edge to `plan_tests`.
+
+M9 added:
+
+```text
+route_after_patch_validation()
+finish_invalid_patch()
+```
+
+The branch is now:
+
+```text
+generate_patch_proposal
+→ validate_patch_proposal
+   ├─ valid → plan_tests
+   └─ invalid → finish_invalid_patch → END
+```
+
+The invalid terminal state records:
+
+```text
+ready_for_human_patch_review: False
+status: patch_validation_failed
+```
+
+This was validated in an actual Typer run and remains a required deterministic boundary.
+
+## Patch grounding-repair experiment
+
+One Typer patch proposal targeted `typer/core.py` but copied an `original_snippet` from the public `Option()` declaration in `typer/params.py`.
+
+Exact-source validation correctly found:
+
+```text
+Match count: 0
+```
+
+M9 experimented with one narrowly scoped grounding-repair attempt containing only:
+
+- the confirmed target file,
+- exact historical target contents,
+- the approved fix summary,
+- recommended changes.
+
+The repair prompt excluded broad investigation context to reduce cross-file contamination.
+
+The experiment also relaxed the requirement that `original_snippet` occur exactly once, because duplicate occurrences already have a safe selector.
+
+However, one repair returned:
+
+```text
+original_snippet: 'None'
+Match count: 223
+```
+
+This forced the occurrence selector into a meaningless choice. The finding is documented, but the repair mechanism is not treated as a proven architectural success and should not be expanded casually.
+
+## Fix-plan file-selection tightening
+
+Typer also produced a more important planning error:
+
+```text
+root cause: TyperOption.value_from_envvar omits return rv
+recommended change: modify TyperOption.value_from_envvar
+files_to_modify: ['typer/params.py']
+```
+
+The correct implementation location was `typer/core.py`.
+
+`generate_fix_plan()` was tightened so that:
+
+- `files_to_modify` contains only files actually requiring code changes,
+- inspection or call-path relevance alone does not make a file writable,
+- public API definition alone does not make a file writable,
+- unconfirmed locations remain in `candidate_files_to_modify`,
+- multiple files remain allowed when inspected evidence supports changing each,
+- every confirmed modification file should correspond to a recommended change.
+
+Debug output was added for confirmed files, candidate files, and recommended changes.
+
+Prompt tightening alone did not eliminate the stochastic Typer mis-selection.
+
+## Root-cause provenance experiment
+
+To associate a root-cause mechanism with the files that directly established it, M9 experimented with:
+
+```text
+root_cause_evidence_files: list[str]
+```
+
+The intended meaning was:
+
+> inspected repository files whose contents directly support the current root-cause mechanism.
+
+It was deliberately not defined as `files_to_modify` because evidence provenance and write targets are different concepts.
+
+Returned paths were deterministically validated against:
+
+```text
+state["repo_files"]
+state["inspected_files"]
+```
+
+### LangGraph state-schema omission
+
+The first implementation added the field to the Pydantic output but omitted it from `IssueAgentState` and the initial state.
+
+The root-cause node printed:
+
+```text
+Root-cause evidence files: ['typer/core.py']
+```
+
+but the fix planner later received an empty list because LangGraph discarded the undeclared state key.
+
+Adding the field to both state definitions fixed that concrete persistence bug.
+
+### Provenance accumulation
+
+The first implementation then unioned provenance across hypothesis rounds:
+
+```text
+params.py
+→ models.py
+→ core.py
+```
+
+All three could remain marked even when the current hypothesis depended only on `core.py`.
+
+The logic was changed so every root-cause call returned provenance for the current hypothesis rather than blindly accumulating historical values.
+
+### Final stabilization decision
+
+Fresh runs showed that the field still did not reliably correct model file selection and added schema, state, prompt, and debugging complexity. It had been introduced while chasing one stochastic Typer planning miss, not a general deterministic workflow failure.
+
+The final M9 stabilization therefore removed `root_cause_evidence_files` from:
+
+- `RootCauseHypothesis`,
+- `IssueAgentState`,
+- initial state,
+- root-cause prompts and return values,
+- fix-planning prompts.
+
+The simpler architecture is easier to explain and retains the real safety rule: only inspected, plan-confirmed `files_to_modify` can become patch targets.
+
+## Typer root-cause instability and hypothesis anchoring
+
+Earlier Typer runs successfully established:
+
+```text
+TyperOption.value_from_envvar
+→ rv = self.resolve_envvar_value(ctx)
+→ rv is returned only when None
+→ non-None rv falls through without return
+→ add return rv
+```
+
+After several prompt/state changes, another run read `typer/core.py` but remained anchored to an earlier `OptionInfo → TyperOption` propagation hypothesis. It exhausted investigation/audit budgets and safely stopped at `fix_plan_blocked`.
+
+This demonstrated two different outcomes:
+
+```text
+safety behavior: successful
+root-cause reasoning: regressed
+```
+
+The same issue/ref can differ because model reasoning is generative, large file reads can hide a tiny defect, and prompts that strongly preserve a previous hypothesis can reinterpret decisive evidence through an earlier weak theory.
+
+The root-cause prompt was therefore changed from:
+
+```text
+preserve the previous hypothesis unless new evidence contradicts it
+```
+
+to the more balanced rule:
+
+```text
+preserve the previous hypothesis only while it remains best-supported;
+when new inspected evidence directly establishes a concrete defect that
+explains the symptom, replace the earlier inferred mechanism;
+the new evidence need not literally contradict the previous hypothesis.
+```
+
+No Typer-specific missing-return heuristic was added.
+
+## Unified Gemma routing for stabilization
+
+The final stabilization pass routed every graph-facing model call through the shared:
+
+```python
+model = gemma_model
+```
+
+This includes triage and fix-plan auditing, which previously used separate Groq/Gemini choices.
+
+The Cerebras Gemma temperature was changed from `0.2` to:
+
+```text
+temperature=0
+```
+
+This does not make model reasoning fully deterministic, but it removes avoidable sampling variance and makes benchmark comparisons easier to interpret.
+
+Alternate provider definitions remain available in `llm.py`; they are not used by current graph nodes.
+
+## Controlled test-planning stabilization
+
+The fresh Typer stabilization run exposed a deterministic context-overflow bug in `plan_tests()`.
+
+The node included up to 6,000 characters from every repository test file. The request reached approximately 143k tokens against a 131k context limit.
+
+The fix was intentionally small:
+
+1. derive lexical relevance terms from the issue, root cause, fix, patch summary, and recommended tests,
+2. rank test files by matches in their source content,
+3. include at most 12 candidates,
+4. include at most 5,000 characters from each candidate.
+
+This bounds candidate evidence to approximately 60k characters before the rest of the prompt.
+
+The model still chooses the target, but a deterministic allowlist now removes any selected target whose file source was not supplied in `test_candidate_contents`.
+
+This enforces the existing principle:
+
+> test filename discovery is not test relevance evidence.
+
+## Dependency classification from nested test output
+
+The resumed Typer run executed 32 focused tests:
+
+```text
+26 passed
+6 failed
+```
+
+The six failures were wrapper tests that invoked:
+
+```text
+python -m coverage
+```
+
+inside a subprocess. The missing `coverage` message appeared inside pytest `stdout`, not top-level runner `stderr`, so the workflow initially classified the result as behavioral failure.
+
+Dependency detection was updated to scan combined stdout/stderr for controlled infrastructure markers such as:
+
+```text
+No module named ...
+node_modules missing
+cannot find module ...
+vitest: command not found
+'vitest' is not recognized
+```
+
+No dependency installation was added.
+
+## Benchmark selection and checkpoint resume
+
+`main.py` now contains the three historical cases:
+
+```text
+typer
+dockhand
+skills
+```
+
+and accepts:
+
+```text
+--case
+--thread-id
+--resume
+```
+
+`--resume` remains false by default. A run can be started with a fresh explicit thread ID and, after an external/model/API crash, resumed from the next pending node with the same ID:
+
+```bash
+uv run python main.py --case skills --thread-id skills-run-01
+uv run python main.py --case skills --thread-id skills-run-01 --resume
+```
+
+Completed nodes are not replayed.
+
+## Deterministic regression tests
+
+M9 added a focused pytest suite covering:
+
+- invalid patch routing,
+- blocked fix-plan routing,
+- resolved audit routing,
+- one-time focused rereads,
+- duplicate snippet positions and deterministic selected-occurrence slicing,
+- unified-diff structural validation,
+- pytest path traversal rejection,
+- Python and JavaScript/Vitest environment detection,
+- relevance-ranked/bounded test evidence,
+- dependency errors embedded in pytest stdout,
+- test-target source-evidence allowlisting.
+
+Pytest discovery is scoped to `tests/` so executable helper scripts are not accidentally collected.
+
+Final result:
+
+```text
+13 passed
+```
+
+## Fresh stabilization benchmark runs
+
+The final M9 changes were exercised with new thread IDs. Human checkpoints were treated as real safety controls rather than automatically approved transitions.
+
+### Typer #1787
+
+```text
+repository: fastapi/typer
+issue: #1787
+ref: 959a356fec72cedcfd4ee3f84790789f8e961989
+thread: stabilization-typer-20260830-01
+final status: patch_approved
+```
+
+The run followed:
+
+```text
+typer/params.py
+→ typer/models.py
+→ typer/main.py
+→ typer/core.py
+```
+
+After reading `typer/core.py`, Gemma correctly replaced the earlier propagation hypothesis with:
+
+```text
+TyperOption.value_from_envvar resolves rv but fails to return a non-None rv.
+```
+
+The fix planner selected:
+
+```text
+files_to_modify: ['typer/core.py']
+recommended change: return self.resolve_envvar_value(ctx) result
+```
+
+Patch generation found one exact occurrence, produced a valid bounded patch, and passed deterministic and semantic validation.
+
+The first `plan_tests` call crashed because of the unbounded candidate prompt described above. The same thread resumed with `--resume` after the bounded-evidence fix.
+
+The resumed run selected focused environment-variable tests, created the historical workspace, applied the patch, detected pytest, and executed 32 tests. Twenty-six passed; six wrapper checks were blocked by missing `coverage` infrastructure. The human patch review approved the exact one-line fix with that limitation recorded.
+
+This run demonstrates that the simplified root-cause architecture can still complete the full workflow.
+
+### Dockhand #1162
+
+```text
+repository: Finsys/dockhand
+issue: #1162
+ref: v1.0.32
+thread: stabilization-dockhand-20260830-01
+final status: fix_plan_rejected
+```
+
+The run correctly identified:
+
+```text
+deployStack uses cpSync as an additive overlay
+→ deleted repository files are not represented at the destination
+```
+
+It also inspected `scripts/emergency/export-stacks.sh` and established that `.env` data inside stack directories has preservation significance.
+
+The focused audit loop resolved the first preservation request. A second request asked about Hawser deletion protocol behavior. Gemma then overclaimed that Dockhand caller code was sufficient to resolve Hawser behavior even though Hawser source was not available.
+
+The resulting plan proposed a Dockhand-only destination cleanup with a `.env` whitelist. That plan was speculative and did not match the evidence boundary of the real cross-repository solution.
+
+The human fix-plan checkpoint rejected it:
+
+```text
+Rejected: Dockhand source does not establish Hawser deletion semantics.
+```
+
+This run did not reach `fix_plan_blocked` because the semantic audit model incorrectly marked the request resolved. The deterministic blocked route still works when `needs_more_investigation=True`; the remaining problem is an audit false positive, not missing routing machinery.
+
+No new agent/state/loop was added in response.
+
+### Skills #1808
+
+```text
+repository: vercel-labs/skills
+issue: #1808
+ref: 65658a84d05961bbd0e2ea1afedb976946131315
+thread: stabilization-skills-20260830-01
+final status: fix_plan_rejected
+```
+
+The first triage call exhausted the full Gemma completion limit instead of producing its small structured result:
+
+```text
+completion_tokens: 12860
+reasoning_tokens: 0
+```
+
+The prompt itself was small, so this was treated as a model-generation failure rather than a graph redesign opportunity. The same thread resumed successfully with `--resume`.
+
+The investigation then established the correct mechanism through:
+
+```text
+src/github-host.ts
+→ src/update.ts
+→ src/update-source.ts
+→ src/add.ts
+→ src/source-parser.ts
+→ src/git.ts
+```
+
+Gemma correctly concluded that update passes shorthand to add, `parseSource` expands shorthand using current `GH_HOST`, and `cloneRepo` uses the resulting URL without correcting the host.
+
+The strategy stage nevertheless converged on a broader `sourceUrl` substitution. After human `investigate_more` feedback, it confirmed that the current `skillPath` branch exists for identity/subpath behavior but still proposed always using `sourceUrl` in both update-source builders.
+
+That plan was rejected because it did not demonstrate preservation of:
+
+- exact locked skill name,
+- folder/subpath behavior,
+- refs,
+- GitHub Enterprise behavior.
+
+This run is evidence of model/semantic-audit variance, not evidence that the core investigation mechanism is absent. An earlier Skills run completed the full patch-validation-test-review workflow successfully, including duplicate occurrence selection.
+
+## Deterministic fixes that should remain
+
+M9 distinguishes the following as general workflow improvements:
+
+- search results remain discovery until files are read,
+- investigation and audit loops remain bounded,
+- active audit requests focus investigation,
+- semantic request-resolution evidence is persisted,
+- focused rereads are limited,
+- resolved audit requests exit cleanly,
+- reviewer feedback is propagated,
+- structured schemas have bounded list sizes,
+- fix strategies cannot be empty,
+- exact duplicate snippets use occurrence selection and deterministic slicing,
+- missing dependencies are never installed automatically,
+- pytest/Vitest/pnpm/Bun/Windows execution is controlled,
+- infrastructure failure is distinct from behavioral failure,
+- invalid patches cannot proceed to testing,
+- unresolved required evidence blocks instead of being revised around,
+- test-planning prompts and selected targets are deterministically bounded/grounded,
+- checkpoint thread IDs and resume behavior are explicit.
+
+## Experiments or model-sensitive behavior not treated as architecture
+
+The following are documented but should not automatically grow into more machinery:
+
+- the patch grounding-repair retry,
+- root-cause evidence provenance,
+- one Typer run missing a tiny defect in a large file,
+- one Dockhand audit call falsely resolving missing Hawser evidence,
+- one Skills strategy selecting a compatibility-risky alternative,
+- one Gemma structured call consuming its full completion budget.
+
+These are valuable benchmark observations. They are not all deterministic workflow defects.
+
+## Known remaining limitations
+
+1. **Audit false positives remain possible.** A semantic model can claim that a request is resolved when the inspected file only shows a caller or protocol payload, not the requested external implementation.
+2. **Human review is still required.** The Dockhand and Skills stabilization runs were stopped correctly only because the human checkpoint rejected unsupported plans.
+3. **Blocked-plan UX is terminal.** `finish_fix_plan_blocked → END` intentionally prevents approval of a plan with known missing evidence. A future restricted review could allow only reject/investigate-more, but it is not implemented.
+4. **Structured content can still be malformed.** Some constraint runs produced placeholder-like or punctuation-corrupted list items. This is documented rather than answered with another schema layer during stabilization.
+5. **Temperature zero is not deterministic reasoning.** Provider execution and generative decisions can still differ across identical runs.
+6. **Dependency-limited tests do not establish merge safety.** The evaluator distinguishes safe-to-review from fully behaviorally validated.
+
+## M9 completion boundary
+
+M9 is considered complete because the project now demonstrates the intended learning/resume-project scope:
+
+```text
+issue investigation
+→ evidence-grounded root cause
+→ constraints and strategy comparison
+→ audited human-approved fix plan
+→ bounded patch generation
+→ deterministic patch validation
+→ isolated controlled testing
+→ regression/test-evidence evaluation
+→ final human patch review
+```
+
+The goal is not perfect benchmark reliability. The goal is a technically credible, explainable system with explicit evidence and safety boundaries.
+
+M10 remains optional and paused while V2 is documented and packaged.
 
 ---
 
@@ -1340,7 +2162,7 @@ M9 should reduce redundant evidence demands without weakening the ability to rem
 
 ## Status
 
-Planned and optional.
+Planned, optional, and currently paused.
 
 ## Goal
 
@@ -1366,7 +2188,7 @@ The V1 historical benchmark remains useful as a regression suite, but V2 should 
 
 ## Typer #1787
 
-V2 M1–M5 demonstrated:
+V2 demonstrated:
 
 - exact root cause,
 - confirmed `typer/core.py` patch target,
@@ -1375,7 +2197,9 @@ V2 M1–M5 demonstrated:
 - exact source-replacement patch generation,
 - deterministic unified diff,
 - isolated exact-ref patch application,
-- conservative no-test-target routing.
+- isolated controlled test execution,
+- infrastructure-aware result classification,
+- final human patch approval in the fresh M9 stabilization run.
 
 ## Dockhand #1162
 
@@ -1386,7 +2210,7 @@ fix stale Git-managed files
 without deleting runtime-created destination data
 ```
 
-This case is valuable for constraint and strategy evaluation.
+This case is valuable for constraint, cross-repository evidence boundaries, and strategy evaluation. The fresh M9 stabilization run found the correct Dockhand mechanism but the semantic auditor overclaimed unavailable Hawser evidence; the human checkpoint rejected the plan.
 
 ## Skills #1808
 
@@ -1399,13 +2223,13 @@ generic Git
 locked skill identity
 ```
 
-This case is valuable for strategy and invariant reasoning.
+This case is valuable for strategy and invariant reasoning. An earlier M9 run completed the full patch/test/review workflow; the later stabilization run found the failure mechanism but its broader `sourceUrl` plan was rejected because locked identity/ref/subpath compatibility was not established.
 
 The benchmark should be used to expose general architectural failures, not to encode special-case rules.
 
 ---
 
-# Main Engineering Lessons from V2 M1–M5
+# Main Engineering Lessons from V2 M1–M9
 
 1. **Correct root cause does not imply correct production strategy.** Constraints and strategy selection deserve their own graph stages.
 2. **Plan auditing must distinguish missing evidence from weak wording.** Missing evidence routes back to repository investigation.
@@ -1418,7 +2242,11 @@ The benchmark should be used to expose general architectural failures, not to en
 9. **A missing test is not a passing test.** Safe skip is an explicit outcome.
 10. **The model should never control the shell.** Logical test selection and command construction are separate responsibilities.
 11. **Dependency installation is a policy decision, not a hidden convenience.** M5 captures missing dependencies instead of installing them.
-12. **Execution evidence and regression judgment are different layers.** M5 captures facts; M6 will interpret them.
+12. **Execution evidence and regression judgment are different layers.** M5 captures facts; M6 interprets them.
+13. **A deterministic routing or validation defect deserves a code fix; one weak model generation may not.** Benchmark variance should not automatically expand architecture.
+14. **Semantic audit is useful but fallible.** Human review remains necessary when the auditor overclaims what an inspected file proves.
+15. **Prompt inputs and structured outputs need deterministic boundaries.** M9 bounds test evidence, rereads, schemas, and selectable targets.
+16. **Simpler state is preferable when an experimental field does not improve behavior.** Root-cause provenance was removed after evaluation rather than retained by default.
 
 ---
 
@@ -1435,15 +2263,16 @@ V2 M5 — Controlled Test Execution
 V2 M6 — Patch Evaluation + Regression Analysis
 V2 M7 — Human Review of Patch/Test Evidence
 V2 M8 — Planner + Investigation Budget Improvements
+V2 M9 — Evidence Sufficiency Calibration + Workflow Stabilization
 ```
 
-Next:
+Current focus:
 
 ```text
-V2 M9 — Evidence Sufficiency Calibration
+V2 documentation, benchmark reporting, demo, and resume/interview packaging
 ```
 
-Later:
+Optional later milestone:
 
 ```text
 V2 M10 — Optional Branch / PR Workflow
