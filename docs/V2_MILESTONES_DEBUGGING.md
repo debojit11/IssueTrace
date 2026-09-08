@@ -2,6 +2,8 @@
 
 This document records the engineering design, debugging, failures, and fixes introduced while extending the frozen IssueTrace V1 investigation system into a controlled V2 patch-and-test workflow.
 
+IssueTrace uses one shared-state LangGraph workflow with role-specialized nodes, rather than independently collaborating agents.
+
 V1 remains the evidence-grounded investigation foundation. V2 adds a stricter sequence:
 
 ```text

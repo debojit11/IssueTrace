@@ -2,6 +2,8 @@
 
 This document records the main engineering problems encountered while building IssueTrace V1, how each problem was diagnosed, and the changes that resolved it.
 
+IssueTrace uses one shared-state LangGraph workflow with role-specialized nodes, rather than independently collaborating agents.
+
 IssueTrace V1 was developed incrementally: first with mock data, then with real GitHub repositories, then persistence, historical evaluation, and finally a benchmark-driven retrieval redesign.
 
 ---

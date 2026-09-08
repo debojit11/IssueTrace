@@ -2,6 +2,8 @@
 
 IssueTrace is a LangGraph-based agent for investigating open-source GitHub issues, grounding conclusions in repository evidence, producing a constrained fix plan, generating a patch proposal, and validating it in an isolated historical workspace.
 
+It is a shared-state, multi-stage agentic workflow with role-specialized nodes, not a system of independently collaborating agents.
+
 > **Status:** V1 complete and frozen, MCP integration complete, V2 Milestones 1–9 complete.
 > **Focus:** Documentation, benchmark reporting, demo, and resume/interview packaging; M10 remains optional and paused.
 

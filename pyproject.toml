@@ -1,7 +1,7 @@
 [project]
 name = "open-source-issue-agent"
 version = "0.1.0"
-description = "Multi-agent system for investigating open-source GitHub issues and producing evidence-grounded fix plans."
+description = "Stateful LangGraph workflow for investigating open-source GitHub issues and producing evidence-grounded fix plans."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
